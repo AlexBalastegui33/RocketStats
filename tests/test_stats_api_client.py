@@ -1,0 +1,378 @@
+"""Unit tests for TAStatsAPI parser, JSON stream decoder, config, and hotkeys."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from src.collectors.stats_api_client import (
+    StatsApiSessionTracker,
+    decode_json_stream,
+    parse_stats_api_message,
+)
+from src.config import AppConfig, ensure_stats_api_ini, load_config, save_config
+from src.models import MatchEndedEvent, MatchStartedEvent
+from src.system.game_watcher import GamePresenceWatcher, is_rocket_league_title
+from src.ui.hotkeys import MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, parse_hotkey_spec
+
+
+def test_stats_api_message_parsing_variants() -> None:
+    start_evt = parse_stats_api_message(
+        {"event": "MatchStart", "PlaylistId": 11, "MatchGUID": "abc-123"}
+    )
+    assert isinstance(start_evt, MatchStartedEvent)
+    assert start_evt.playlist_id == 11
+    assert start_evt.match_guid == "abc-123"
+
+    # Direct score_for / score_against with nested data envelope
+    end_evt = parse_stats_api_message(
+        {
+            "event": "match_end",
+            "data": {
+                "playlist": "RankedDoubles",
+                "score_for": 3,
+                "score_against": 1,
+                "result": "Win",
+                "match_guid": "abc-123",
+            },
+        }
+    )
+    assert isinstance(end_evt, MatchEndedEvent)
+    assert end_evt.playlist_id == 11
+    assert end_evt.result == "W"
+    assert end_evt.score_for == 3
+    assert end_evt.score_against == 1
+
+    # Blue/Orange team format (local player on Orange team = 1)
+    orange_loss = parse_stats_api_message(
+        {
+            "Event": "GameOver",
+            "Playlist": 13,
+            "BlueScore": 4,
+            "OrangeScore": 2,
+            "LocalTeam": 1,
+        }
+    )
+    assert isinstance(orange_loss, MatchEndedEvent)
+    assert orange_loss.playlist_id == 13
+    assert orange_loss.score_for == 2
+    assert orange_loss.score_against == 4
+    assert orange_loss.result == "L"
+
+
+    # Official MatchStatsExporter_TA uppercase Event/Data envelope
+    official_end = parse_stats_api_message(
+        {
+            "Event": "MatchEnded",
+            "Data": {
+                "MatchGuid": "A1B2C3",
+                "PlaylistId": 11,
+                "WinnerTeamNum": 1,
+                "LocalTeamNum": 1,
+                "Teams": [
+                    {"TeamNum": 0, "Name": "Blue", "Score": 1},
+                    {"TeamNum": 1, "Name": "Orange", "Score": 3},
+                ],
+            },
+        }
+    )
+    assert isinstance(official_end, MatchEndedEvent)
+    assert official_end.match_guid == "A1B2C3"
+    assert official_end.playlist_id == 11
+    assert official_end.score_for == 3
+    assert official_end.score_against == 1
+    assert official_end.result == "W"
+
+
+def test_decode_json_stream_handles_partial_and_concatenated_chunks() -> None:
+    chunk1 = '{"event": "match_start", "playlist": 11}\n{"event": "match_end",'
+    objs1, rem1 = decode_json_stream(chunk1)
+    assert len(objs1) == 1
+    assert objs1[0]["event"] == "match_start"
+    assert rem1.startswith('{"event": "match_end"')
+
+    chunk2 = rem1 + ' "score_for": 2, "score_against": 1}{"event": "match_start"}'
+    objs2, rem2 = decode_json_stream(chunk2)
+    assert len(objs2) == 2
+    assert objs2[0]["score_for"] == 2
+    assert objs2[1]["event"] == "match_start"
+    assert rem2 == ""
+
+
+def test_config_roundtrip_and_stats_api_ini_setup(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(window_x=120, window_y=80, locked=False, auto_hide_in_match=True)
+    save_config(cfg, cfg_path)
+    loaded = load_config(cfg_path)
+    assert loaded.window_x == 120
+    assert loaded.window_y == 80
+    assert loaded.locked is False
+    assert loaded.auto_hide_in_match is True
+
+    ini_path = tmp_path / "TAGame" / "Config" / "TAStatsAPI.ini"
+    path1, created1, _msg1 = ensure_stats_api_ini(path=ini_path)
+    assert path1 == ini_path
+    assert created1 is True
+    ini_text = ini_path.read_text(encoding="utf-8")
+    assert "[TAGame.MatchStatsExporter_TA]" in ini_text
+    assert "Port=49123" in ini_text
+    assert "PacketSendRate=5" in ini_text
+
+    # Second call detects valid existing config without overwriting.
+    _path2, created2, _msg2 = ensure_stats_api_ini(path=ini_path)
+    assert created2 is False
+
+    # Existing Rocket League default file (PacketSendRate=0 + [IniVersion]):
+    # without overwrite -> warns; with overwrite -> enables while preserving IniVersion & WebPort.
+    ini_path.write_text(
+        "[TAGame.MatchStatsExporter_TA]\n"
+        "Port=49123\n"
+        "WebPort=49124\n"
+        "PacketSendRate=0\n\n"
+        "[IniVersion]\n"
+        "0=1785919972.000000\n",
+        encoding="utf-8",
+    )
+    _p3, updated3, msg3 = ensure_stats_api_ini(path=ini_path, overwrite=False)
+    assert updated3 is False
+    assert "PacketSendRate=0" in msg3
+
+    _p4, updated4, _msg4 = ensure_stats_api_ini(path=ini_path, overwrite=True)
+    assert updated4 is True
+    preserved = ini_path.read_text(encoding="utf-8")
+    assert "Port=49123" in preserved
+    assert "WebPort=49124" in preserved
+    assert "PacketSendRate=5" in preserved
+    assert "[IniVersion]" in preserved
+    assert "0=1785919972.000000" in preserved
+
+
+def test_hotkey_spec_parser() -> None:
+    mods_f8, vk_f8 = parse_hotkey_spec("F8")
+    assert mods_f8 == MOD_NOREPEAT
+    assert vk_f8 == 0x77
+
+    mods_combo, vk_f9 = parse_hotkey_spec("Ctrl+Shift+F9")
+    assert mods_combo == (MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT)
+    assert vk_f9 == 0x78
+
+    with pytest.raises(ValueError):
+        parse_hotkey_spec("InvalidKeyName")
+
+
+def test_stats_api_tracker_detects_mvp_from_update_state() -> None:
+    tracker = StatsApiSessionTracker(local_player_name="Balas")
+
+    start = tracker.process_message({"Event": "MatchCreated", "Data": {"MatchGuid": "m-mvp-1", "PlaylistId": 11}})
+    assert isinstance(start, MatchStartedEvent)
+
+    # Periodic UpdateState carries scoreboard players & scores.
+    assert (
+        tracker.process_message(
+            {
+                "Event": "UpdateState",
+                "Data": {
+                    "MatchGuid": "m-mvp-1",
+                    "Teams": [
+                        {"TeamNum": 0, "Name": "Blue", "Score": 3},
+                        {"TeamNum": 1, "Name": "Orange", "Score": 1},
+                    ],
+                    "Players": [
+                        {"Name": "Balas", "TeamNum": 0, "Score": 640},
+                        {"Name": "Teammate", "TeamNum": 0, "Score": 420},
+                        {"Name": "Opp1", "TeamNum": 1, "Score": 510},
+                        {"Name": "Opp2", "TeamNum": 1, "Score": 300},
+                    ],
+                },
+            }
+        )
+        is None
+    )
+
+    # MatchEnded omits Players, so tracker merges UpdateState scoreboard to infer MVP = True.
+    end = tracker.process_message(
+        {
+            "Event": "MatchEnded",
+            "Data": {
+                "MatchGuid": "m-mvp-1",
+                "WinnerTeamNum": 0,
+                "Teams": [
+                    {"TeamNum": 0, "Score": 3},
+                    {"TeamNum": 1, "Score": 1},
+                ],
+            },
+        }
+    )
+    assert isinstance(end, MatchEndedEvent)
+    assert end.result == "W"
+    assert end.score_for == 3
+    assert end.score_against == 1
+    assert end.is_mvp is True
+
+    # Second match where teammate outscored local player -> Win but NOT MVP.
+    tracker.process_message({"Event": "MatchCreated", "Data": {"MatchGuid": "m-mvp-2", "PlaylistId": 11}})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "m-mvp-2",
+                "Players": [
+                    {"Name": "Balas", "TeamNum": 1, "Score": 310},
+                    {"Name": "CarryMate", "TeamNum": 1, "Score": 780},
+                ],
+            },
+        }
+    )
+    end2 = tracker.process_message(
+        {
+            "Event": "MatchEnded",
+            "Data": {
+                "MatchGuid": "m-mvp-2",
+                "WinnerTeamNum": 1,
+                "Teams": [{"TeamNum": 0, "Score": 1}, {"TeamNum": 1, "Score": 2}],
+            },
+        }
+    )
+    assert isinstance(end2, MatchEndedEvent)
+    assert end2.result == "W"
+    assert end2.is_mvp is False
+
+
+def test_game_presence_title_filter_and_transitions() -> None:
+    assert is_rocket_league_title("Rocket League (64-bit, DX11, Cooked)") is True
+    assert is_rocket_league_title("Rocket League") is True
+    assert is_rocket_league_title("Rocket League Tracker - Google Chrome") is False
+    assert is_rocket_league_title("RocketStats - PyCharm") is False
+
+    state = {"running": False}
+    events: list[str] = []
+    watcher = GamePresenceWatcher(detector=lambda: state["running"])
+    watcher.game_started.connect(lambda: events.append("started"))
+    watcher.game_stopped.connect(lambda: events.append("stopped"))
+
+    assert watcher.check_now() is False
+    assert events == []
+
+    state["running"] = True
+    assert watcher.check_now() is True
+    assert watcher.check_now() is True  # No duplicate emission
+    assert events == ["started"]
+
+    state["running"] = False
+    assert watcher.check_now() is False
+    assert events == ["started", "stopped"]
+
+
+def test_single_instance_lock_prevents_duplicates() -> None:
+    from src.system.single_instance import SingleInstanceLock
+
+    mutex_name = "Local\\RocketStats_UnitTest_SingleInstance_Mutex"
+    first = SingleInstanceLock(name=mutex_name)
+    second = SingleInstanceLock(name=mutex_name)
+    try:
+        assert first.acquire() is True
+        assert second.acquire() is False
+    finally:
+        first.release()
+        second.release()
+
+    # After release, another instance can acquire cleanly.
+    third = SingleInstanceLock(name=mutex_name)
+    try:
+        assert third.acquire() is True
+    finally:
+        third.release()
+
+
+def test_autostart_command_when_frozen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import sys
+
+    from src.system.autostart import build_autostart_command
+
+    fake_exe = tmp_path / "RocketStats.exe"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+
+    cmd = build_autostart_command()
+    assert cmd == f'"{fake_exe.resolve()}"'
+
+
+def test_stats_api_tracker_handles_nested_game_and_dict_players() -> None:
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalastegui")
+    tracker.process_message(
+        {
+            "event": "game:update_state",
+            "data": {
+                "game": {
+                    "match_guid": "nested-guid-1",
+                    "playlist_id": 11,
+                    "teams": [
+                        {"team": 0, "score": 4},
+                        {"team": 1, "score": 2},
+                    ],
+                },
+                "players": {
+                    "p1": {"name": "AlexBalastegui", "team": 0, "score": 550},
+                    "p2": {"name": "Mate", "team": 0, "score": 320},
+                },
+            },
+        }
+    )
+    end = tracker.process_message(
+        {
+            "event": "game:match_ended",
+            "data": {"winner_team_num": 0},
+        }
+    )
+    assert isinstance(end, MatchEndedEvent)
+    assert end.result == "W"
+    assert end.score_for == 4
+    assert end.score_against == 2
+    assert end.is_mvp is True
+    assert end.playlist_id == 11
+
+
+def test_match_destroyed_does_not_emit_match_ended_and_diagnostics_writes_log(tmp_path: Path) -> None:
+    from src.diagnostics import get_logger, setup_diagnostics
+
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalastegui")
+    # Leaving Free Play emits MatchDestroyed -> must NOT be treated as a Ranked match end!
+    assert tracker.process_message({"Event": "MatchDestroyed", "Data": {}}) is None
+
+    log_file = tmp_path / "logs" / "rocketstats.log"
+    created = setup_diagnostics(log_file)
+    get_logger().info("diagnostic smoke line")
+    for h in list(get_logger().handlers):
+        h.flush()
+    assert created == log_file
+    assert "diagnostic smoke line" in log_file.read_text(encoding="utf-8")
+
+
+def test_stats_api_decodes_double_encoded_json_string_data() -> None:
+    """Rocket League sends Data as a JSON-encoded string: {'Event': 'MatchEnded', 'Data': '{...}'}."""
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalastegui")
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"FF5D8D72","PlaylistId":11,'
+                '"Teams":[{"TeamNum":0,"Score":5},{"TeamNum":1,"Score":2}],'
+                '"Players":[{"Name":"AlexBalastegui","TeamNum":0,"Score":699},'
+                '{"Name":"fraieio","TeamNum":0,"Score":461}]}'
+            ),
+        }
+    )
+    end = tracker.process_message(
+        {
+            "Event": "MatchEnded",
+            "Data": '{"MatchGuid":"FF5D8D72","WinnerTeamNum":0}',
+        }
+    )
+    assert isinstance(end, MatchEndedEvent)
+    assert end.match_guid == "FF5D8D72"
+    assert end.result == "W"
+    assert end.score_for == 5
+    assert end.score_against == 2
+    assert end.is_mvp is True

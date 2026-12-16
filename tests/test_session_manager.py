@@ -1,0 +1,484 @@
+"""Unit tests for SessionManager: streaks, multi-playlist isolation, instant leave, and SQLite."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from src.database import TrackerDatabase
+from src.models import MatchEndedEvent, MatchStartedEvent, SkillUpdateEvent
+from src.session_manager import SessionManager
+
+
+class FakeClock:
+    """Deterministic UTC clock for testing session timeouts and ordering."""
+
+    def __init__(self, start: datetime | None = None) -> None:
+        self.current = start or datetime(2026, 5, 1, 18, 0, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, **kwargs: float) -> datetime:
+        self.current = self.current + timedelta(**kwargs)
+        return self.current
+
+
+def test_streaks_winrate_and_net_mmr() -> None:
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1600, timestamp=clock()))
+
+    # Match 1: Loss (-9 -> 1591)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(minutes=1)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="L", score_for=1, score_against=3, timestamp=clock.advance(minutes=5))
+    )
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1591, timestamp=clock.advance(seconds=3)))
+
+    snap = mgr.get_snapshot()
+    pl = snap.playlists[11]
+    assert pl.streak_text == "1L"
+    assert pl.net_mmr_delta == -9
+
+    # Matches 2, 3, 4: 3 consecutive wins (+9, +9, +9 -> 1618)
+    for score_for, next_mmr in ((3, 1600), (4, 1609), (2, 1618)):
+        mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(minutes=1)))
+        mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result="W",
+                score_for=score_for,
+                score_against=1,
+                timestamp=clock.advance(minutes=5),
+            )
+        )
+        mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=next_mmr, timestamp=clock.advance(seconds=2)))
+
+    snap = mgr.get_snapshot()
+    pl = snap.playlists[11]
+    assert pl.start_mmr == 1600
+    assert pl.current_mmr == 1618
+    assert pl.net_mmr_delta == 18
+    assert pl.wins == 3
+    assert pl.losses == 1
+    assert pl.win_rate == 75.0
+    assert pl.streak_type == "W"
+    assert pl.streak_count == 3
+    assert pl.streak_text == "3W"
+    assert pl.mmr_history == [1600, 1591, 1600, 1609, 1618]
+    assert snap.total_matches == 4
+    db.close()
+
+
+def test_instant_leave_defers_mmr_and_avoids_false_zero() -> None:
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1615, timestamp=clock()))
+
+    # Player wins 4-2 and instant-leaves before MMR updates.
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(minutes=1)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(
+            playlist_id=11,
+            result="W",
+            score_for=4,
+            score_against=2,
+            match_guid="g-instant-1",
+            timestamp=clock.advance(minutes=5),
+        )
+    )
+
+    snap = mgr.get_snapshot()
+    assert snap.matches[0].status == "pending"
+    assert snap.matches[0].mmr_delta is None
+    assert snap.playlists[11].pending_matches == 1
+
+    # Rocket League log repeats stale MMR 1615 in menu: MUST NOT register a false +0!
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1615, timestamp=clock.advance(seconds=4)))
+    snap = mgr.get_snapshot()
+    assert snap.matches[0].status == "pending"
+    assert snap.matches[0].mmr_delta is None
+    assert snap.playlists[11].pending_matches == 1
+
+    # Next queue search fetches real updated MMR (1625 -> +10).
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1625, timestamp=clock.advance(seconds=35)))
+    snap = mgr.get_snapshot()
+    assert snap.matches[0].status == "reconciled"
+    assert snap.matches[0].mmr_before == 1615
+    assert snap.matches[0].mmr_after == 1625
+    assert snap.matches[0].mmr_delta == 10
+    assert snap.playlists[11].pending_matches == 0
+    assert snap.playlists[11].current_mmr == 1625
+    assert snap.playlists[11].net_mmr_delta == 10
+    db.close()
+
+
+def test_multiple_instant_leaves_same_result_reconcile_cleanly() -> None:
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1600, timestamp=clock()))
+
+    # Two wins with instant leave before MMR arrives (+19 total -> +10 and +9).
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=1, timestamp=clock.advance(minutes=5))
+    )
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=2, score_against=0, timestamp=clock.advance(minutes=6))
+    )
+    assert mgr.get_snapshot().playlists[11].pending_matches == 2
+
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1619, timestamp=clock.advance(seconds=20)))
+    snap = mgr.get_snapshot()
+    assert snap.playlists[11].pending_matches == 0
+    assert snap.matches[0].status == "reconciled"
+    assert snap.matches[1].status == "reconciled"
+    assert (snap.matches[0].mmr_delta or 0) + (snap.matches[1].mmr_delta or 0) == 19
+    assert snap.matches[1].mmr_after == 1619
+    db.close()
+
+
+def test_playlist_isolation_between_2v2_3v3_and_1v1() -> None:
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+
+    # Seed different starting MMRs per playlist.
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1620, timestamp=clock()))
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=13, mmr=1540, timestamp=clock()))
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=10, mmr=1380, timestamp=clock()))
+
+    # 2v2 Win (+9 -> 1629)
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=2, timestamp=clock.advance(minutes=5))
+    )
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1629, timestamp=clock.advance(seconds=2)))
+
+    # Switch to 3v3 Loss (-10 -> 1530)
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=13, result="L", score_for=0, score_against=2, timestamp=clock.advance(minutes=6))
+    )
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=13, mmr=1530, timestamp=clock.advance(seconds=2)))
+
+    # Switch to 1v1 Win (+11 -> 1391)
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=10, result="W", score_for=6, score_against=4, timestamp=clock.advance(minutes=6))
+    )
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=10, mmr=1391, timestamp=clock.advance(seconds=2)))
+
+    snap = mgr.get_snapshot()
+    assert snap.total_matches == 3
+    assert snap.active_playlist_id == 10  # auto-detected last played
+
+    assert snap.playlists[11].start_mmr == 1620
+    assert snap.playlists[11].current_mmr == 1629
+    assert snap.playlists[11].net_mmr_delta == 9
+    assert snap.playlists[11].streak_text == "1W"
+
+    assert snap.playlists[13].start_mmr == 1540
+    assert snap.playlists[13].current_mmr == 1530
+    assert snap.playlists[13].net_mmr_delta == -10
+    assert snap.playlists[13].streak_text == "1L"
+
+    assert snap.playlists[10].start_mmr == 1380
+    assert snap.playlists[10].current_mmr == 1391
+    assert snap.playlists[10].net_mmr_delta == 11
+    assert snap.playlists[10].streak_text == "1W"
+    db.close()
+
+
+def test_pre_match_end_skill_ordering_is_reconciled() -> None:
+    """When Launch.log emits the new MMR just before Stats API sends match_ended."""
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1600, timestamp=clock()))
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(minutes=1)))
+    # Skill arrives 2 seconds before MatchEndedEvent.
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1609, timestamp=clock.advance(minutes=5)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=1, timestamp=clock.advance(seconds=2))
+    )
+
+    snap = mgr.get_snapshot()
+    assert snap.matches[0].status == "reconciled"
+    assert snap.matches[0].mmr_before == 1600
+    assert snap.matches[0].mmr_after == 1609
+    assert snap.matches[0].mmr_delta == 9
+    db.close()
+
+
+def test_auto_new_session_after_three_hours_and_persistence(tmp_path: Path) -> None:
+    db_file = tmp_path / "tracker.db"
+    clock = FakeClock()
+    db = TrackerDatabase(db_file)
+    mgr = SessionManager(db, session_timeout_hours=3.0, clock=clock)
+
+    first_session_id = mgr.get_snapshot().session_id
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1610, timestamp=clock()))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=0, timestamp=clock.advance(minutes=5))
+    )
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1619, timestamp=clock.advance(seconds=2)))
+    db.close()
+
+    # Reopen within 1 hour -> restores existing session from SQLite.
+    clock.advance(hours=1)
+    db2 = TrackerDatabase(db_file)
+    mgr2 = SessionManager(db2, session_timeout_hours=3.0, clock=clock)
+    restored = mgr2.get_snapshot()
+    assert restored.session_id == first_session_id
+    assert restored.total_matches == 1
+    assert restored.playlists[11].start_mmr == 1610
+    assert restored.playlists[11].current_mmr == 1619
+
+    # Manual new session carries over current MMR as new start_mmr.
+    manual = mgr2.start_new_session(clock.advance(minutes=10))
+    assert manual.session_id != first_session_id
+    assert manual.total_matches == 0
+    assert manual.playlists[11].start_mmr == 1619
+    assert manual.playlists[11].current_mmr == 1619
+    assert manual.playlists[11].net_mmr_delta == 0
+
+    # Jump >3 hours -> automatic new session on next activity.
+    session_before_gap = manual.session_id
+    clock.advance(hours=3, minutes=5)
+    mgr2.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1630, timestamp=clock()))
+    after_gap = mgr2.get_snapshot()
+    assert after_gap.session_id != session_before_gap
+    assert after_gap.playlists[11].start_mmr == 1630
+    assert after_gap.playlists[11].net_mmr_delta == 0
+    db2.close()
+
+
+def test_game_launch_new_session_and_f10_restore_before_first_match(tmp_path: Path) -> None:
+    db_file = tmp_path / "restore.db"
+    clock = FakeClock()
+    db = TrackerDatabase(db_file)
+    mgr = SessionManager(db, clock=clock)
+
+    # First RL launch: play 2 matches (1 MVP) and close RL.
+    mgr.on_game_launched(clock())
+    session1_id = mgr.get_snapshot().session_id
+    assert mgr.can_restore_previous is False
+
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1600, timestamp=clock.advance(seconds=2)))
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(minutes=1)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(
+            playlist_id=11,
+            result="W",
+            score_for=3,
+            score_against=1,
+            is_mvp=True,
+            timestamp=clock.advance(minutes=5),
+        )
+    )
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1609, timestamp=clock.advance(seconds=3)))
+    mgr.on_game_closed(clock.advance(minutes=1))
+
+    # Accidental close -> reopen RL: starts a fresh session, F10 restore IS available.
+    mgr.on_game_launched(clock.advance(seconds=20))
+    session2_id = mgr.get_snapshot().session_id
+    assert session2_id != session1_id
+    assert mgr.get_snapshot().total_matches == 0
+    assert mgr.can_restore_previous is True
+    assert mgr.get_snapshot().can_restore_previous is True
+
+    # Press F10 before starting 1st match -> restores session 1 with its MVP and history!
+    assert mgr.restore_previous_session(clock.advance(seconds=5)) is True
+    restored = mgr.get_snapshot()
+    assert restored.session_id == session1_id
+    assert restored.total_matches == 1
+    assert restored.total_mvps == 1
+    assert restored.playlists[11].mvps == 1
+    assert restored.matches[0].is_mvp is True
+    assert restored.can_restore_previous is False
+
+    # Close and reopen RL again: now start 1st match -> F10 must be locked out permanently!
+    mgr.on_game_closed(clock.advance(minutes=2))
+    mgr.on_game_launched(clock.advance(minutes=1))
+    assert mgr.can_restore_previous is True
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(minutes=1)))
+    assert mgr.can_restore_previous is False
+    assert mgr.restore_previous_session(clock.advance(seconds=2)) is False
+
+    # Verify long-term mmr_history table recorded MMR progression in SQLite.
+    history = db.get_mmr_history(playlist_id=11)
+    assert [row["mmr"] for row in history] == [1600, 1609]
+    db.close()
+
+
+def test_closing_empty_session_preserves_previous_restorable_session() -> None:
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+
+    # Play 1 match in session 1 and close RL.
+    mgr.on_game_launched(clock())
+    session1_id = mgr.get_snapshot().session_id
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=2, score_against=0, timestamp=clock.advance(minutes=5))
+    )
+    mgr.on_game_closed(clock.advance(minutes=1))
+
+    # Open RL without playing anything and close it immediately.
+    mgr.on_game_launched(clock.advance(minutes=1))
+    mgr.on_game_closed(clock.advance(seconds=30))
+
+    # Open RL again -> session 1 must STILL be restorable via F10!
+    mgr.on_game_launched(clock.advance(seconds=30))
+    assert mgr.can_restore_previous is True
+    assert mgr.restore_previous_session(clock.advance(seconds=5)) is True
+    assert mgr.get_snapshot().session_id == session1_id
+    db.close()
+
+
+def test_play_again_mmr_before_match_end_and_rich_presence_fallback() -> None:
+    """Reproduces the exact real Rocket League timeline observed across 3 matches."""
+    from src.models import LiveScoreEvent
+
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+    mgr.on_game_launched(clock())
+
+    # Queue Match 1: PartyLeaderMMR = 71.7221 -> 1534
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1534, mu=71.7221, timestamp=clock.advance(seconds=30)))
+
+    # During Match 1: Rich Presence reports 0-3
+    mgr.handle_live_score_update(LiveScoreEvent(playlist_id=11, score_for=0, score_against=3, timestamp=clock.advance(minutes=5)))
+
+    # Player hits Play Again -> StartMatchmaking logs 1518 2s BEFORE StatsAPI sends MatchEnded(0-0)!
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1518, mu=70.9005, timestamp=clock.advance(seconds=15)))
+    mgr.handle_match_ended(MatchEndedEvent(playlist_id=11, result="L", score_for=0, score_against=0, timestamp=clock.advance(seconds=2)))
+
+    # Match 2: Rich Presence 0-3, Play Again logs 1502 5s before MatchEnded(0-0)
+    mgr.handle_live_score_update(LiveScoreEvent(playlist_id=11, score_for=0, score_against=3, timestamp=clock.advance(minutes=3)))
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1502, mu=70.1094, timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(MatchEndedEvent(playlist_id=11, result="L", score_for=0, score_against=0, timestamp=clock.advance(seconds=5)))
+
+    # Match 3: Rich Presence 4-5, player exits without queuing Match 4 -> pending
+    mgr.handle_live_score_update(LiveScoreEvent(playlist_id=11, score_for=4, score_against=5, timestamp=clock.advance(minutes=5)))
+    mgr.handle_match_ended(MatchEndedEvent(playlist_id=11, result="L", score_for=0, score_against=0, timestamp=clock.advance(seconds=8)))
+
+    snap = mgr.get_snapshot()
+    pl = snap.playlists[11]
+    assert pl.start_mmr == 1534
+    assert pl.current_mmr == 1502
+    assert pl.net_mmr_delta == -32
+    assert pl.losses == 3
+    assert pl.streak_text == "3L"
+
+    assert snap.matches[0].score_text == "0-3"
+    assert snap.matches[0].mmr_delta == -16
+    assert snap.matches[0].status == "reconciled"
+
+    assert snap.matches[1].score_text == "0-3"
+    assert snap.matches[1].mmr_delta == -16
+    assert snap.matches[1].status == "reconciled"
+
+    assert snap.matches[2].score_text == "4-5"
+    assert snap.matches[2].mmr_delta is None
+    assert snap.matches[2].status == "pending"
+    db.close()
+
+
+def test_dedup_merge_final_score_upgrade_and_forfeit_mmr_split() -> None:
+    """Verify StatsAPI+Launch.log dedup, late 4-0 score upgrade, OCR MVP, and 2-loss -31 split."""
+    from src.models import LiveScoreEvent
+
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+    mgr.on_game_launched(clock())
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1487, timestamp=clock.advance(seconds=10)))
+
+    # 1) Early forfeit match (Champions Field 2-4 L) caught by Launch.log -> pending, stale 1487 ignored
+    mgr.handle_match_ended(MatchEndedEvent(playlist_id=11, result="L", score_for=2, score_against=4, timestamp=clock.advance(minutes=5)))
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1487, timestamp=clock.advance(seconds=6)))
+    assert mgr.get_snapshot().playlists[11].pending_matches == 1
+
+    # 2) Next match (Farmstead 1-3 L): BOTH Launch.log and StatsAPI report end within 5s -> merged into 1 match!
+    mgr.handle_match_ended(MatchEndedEvent(playlist_id=11, result="L", score_for=1, score_against=3, timestamp=clock.advance(minutes=5)))
+    mgr.handle_match_ended(MatchEndedEvent(playlist_id=11, result="L", score_for=0, score_against=0, timestamp=clock.advance(seconds=5)))
+    assert mgr.get_snapshot().total_matches == 2
+    assert mgr.get_snapshot().playlists[11].pending_matches == 2
+
+    # Next queue emits 1456 (-31 total) -> splits cleanly into -16 and -15 across the 2 losses!
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1456, timestamp=clock.advance(seconds=15)))
+    snap = mgr.get_snapshot()
+    assert snap.matches[0].mmr_delta == -16
+    assert snap.matches[1].mmr_delta == -15
+    assert snap.matches[1].mmr_after == 1456
+
+    # 3) Won match arrives with stale 2-0 score, then post-match Rich Presence upgrades to 4-0
+    #    and scoreboard OCR reconciles MMR (+15 -> 1471) + MVP immediately!
+    mgr.handle_match_ended(MatchEndedEvent(playlist_id=11, result="W", score_for=2, score_against=0, timestamp=clock.advance(minutes=6)))
+    mgr.handle_live_score_update(LiveScoreEvent(playlist_id=11, score_for=4, score_against=0, is_final=True, timestamp=clock.advance(seconds=8)))
+    mgr.mark_latest_match_mvp(11, True)
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1471, source="scoreboard_ocr", timestamp=clock.advance(seconds=1)))
+
+    final_snap = mgr.get_snapshot()
+    assert final_snap.total_matches == 3
+    m3 = final_snap.matches[2]
+    assert m3.score_text == "4-0"
+    assert m3.is_mvp is True
+    assert m3.mmr_delta == 15
+    assert m3.mmr_after == 1471
+    assert m3.status == "reconciled"
+    db.close()
+
+
+def test_free_play_phantom_ignored_and_party_ocr_reconstructs_start_mmr() -> None:
+    """Leaving Free Play must NOT record a 0-0 match; OCR delta on 1st match reconstructs start_mmr."""
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, clock=clock)
+    mgr.on_game_launched(clock())
+
+    # Player sits in Free Play, then leaves Free Play to join 3v3 -> phantom 0-0 must be ignored!
+    mgr.set_in_training(True)
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=13, result="L", score_for=0, score_against=0, match_guid=None, timestamp=clock.advance(minutes=2))
+    )
+    assert mgr.get_snapshot().total_matches == 0
+
+    # Real 3v3 Match #1 ends (0-1 L) while in party as non-leader (no Launch.log start_mmr).
+    mgr.set_in_training(False)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=13, match_guid="3v3-g1", timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=13, result="L", score_for=0, score_against=1, match_guid="3v3-g1", timestamp=clock.advance(minutes=5))
+    )
+    # ScoreboardOCR reads `-16 1139` -> infers start_mmr = 1155 automatically!
+    mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=13, mmr=1139, observed_delta=-16, source="scoreboard_ocr", timestamp=clock.advance(seconds=8))
+    )
+
+    # Switch to 2v2 Match #1 (3-2 W) as non-leader -> OCR reads `+15 1471` -> infers start_mmr = 1456!
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="2v2-g1", timestamp=clock.advance(minutes=1)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=2, match_guid="2v2-g1", timestamp=clock.advance(minutes=5))
+    )
+    mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=1471, observed_delta=15, source="scoreboard_ocr", timestamp=clock.advance(seconds=8))
+    )
+
+    snap = mgr.get_snapshot()
+    assert snap.total_matches == 2
+    assert snap.playlists[13].start_mmr == 1155
+    assert snap.playlists[13].current_mmr == 1139
+    assert snap.playlists[13].net_mmr_delta == -16
+    assert snap.playlists[11].start_mmr == 1456
+    assert snap.playlists[11].current_mmr == 1471
+    assert snap.playlists[11].net_mmr_delta == 15
+    assert snap.matches[0].mmr_delta == -16
+    assert snap.matches[1].mmr_delta == 15
+    db.close()

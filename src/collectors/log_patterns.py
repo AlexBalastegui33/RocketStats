@@ -1,0 +1,169 @@
+"""Isolated Regex patterns for parsing Rocket League's Launch.log.
+
+Keep all patch-sensitive log regular expressions in this module so that if a
+future Rocket League update tweaks log formatting, only these patterns need
+adjustment. Run the app with `--debug-log` to inspect live skill/matchmaking
+lines from your current game version.
+"""
+
+from __future__ import annotations
+
+import re
+
+# Standard Rocket League MMR conversion from TrueSkill Mu.
+MU_TO_MMR_SCALE = 20.0
+MU_TO_MMR_OFFSET = 100.0
+
+
+def mu_to_mmr(mu: float) -> int:
+    """Convert Rocket League's TrueSkill Mu value to displayed MMR."""
+    return round(mu * MU_TO_MMR_SCALE + MU_TO_MMR_OFFSET)
+
+
+# Keywords used by `--debug-log` to echo relevant lines from Launch.log.
+DEBUG_LOG_KEYWORDS: tuple[str, ...] = (
+    "partyleadermmr",
+    "startmatchmaking",
+    "skill",
+    "mmr",
+    "mu=",
+    "mu:",
+    '"mu"',
+    "playlist",
+    "matchmaking",
+    "psynet",
+    "onlinegameskill",
+)
+
+# 0) Current Rocket League patch format (2025/2026+):
+#    [0031.84] Matchmaking: Pre-divide PartyLeaderMMR: 71.7221
+#    [0031.84] Matchmaking: Post-divide PartyLeaderMMR: 71.7221
+#    [0031.84] Matchmaking: PartyLeaderTier=(19)
+#    [0031.84] Matchmaking: StartMatchmaking at ... for playlists 11 on game server ...
+#    Note: PartyLeaderMMR is logged as TrueSkill Mu (~71.72 -> round(71.72*20+100)=1534 MMR).
+PARTY_LEADER_MMR_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Matchmaking:\s*Pre-divide\s+PartyLeaderMMR:\s*(?P<mu>-?\d+(?:\.\d+)?)
+    """
+)
+
+START_MATCHMAKING_PLAYLISTS_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    StartMatchmaking\b.*?\bfor\s+playlists\s+(?P<playlists>\d+(?:\s*,\s*\d+)*)
+    """
+)
+
+# 1) Lines that contain both Playlist and Mu (and optional Sigma), e.g.:
+#    [0124.12] OnlineGameSkill: UpdateSkill Playlist=11 Mu=75.7500 Sigma=2.5000
+#    [0124.12] PsyNet: Skill PlaylistId: 13, Mu: 74.20, Sigma: 2.50
+#    {"Playlist": 11, "Mu": 75.75, "Sigma": 2.5}
+SKILL_MU_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"""(?ix)
+        (?:playlist(?:id)?)\s*["']?\s*[:=]\s*\(?(?P<playlist>\d+)\)?
+        .*?
+        (?:skill)?mu\s*["']?\s*[:=]\s*\(?(?P<mu>-?\d+(?:\.\d+)?)\)?
+        (?:.*?sigma\s*["']?\s*[:=]\s*\(?(?P<sigma>\d+(?:\.\d+)?)\)?)?
+        """
+    ),
+    re.compile(
+        r"""(?ix)
+        (?:skill)?mu\s*["']?\s*[:=]\s*\(?(?P<mu>-?\d+(?:\.\d+)?)\)?
+        (?:.*?sigma\s*["']?\s*[:=]\s*\(?(?P<sigma>\d+(?:\.\d+)?)\)?)?
+        .*?
+        (?:playlist(?:id)?)\s*["']?\s*[:=]\s*\(?(?P<playlist>\d+)\)?
+        """
+    ),
+)
+
+# 2) Lines that report an already-computed MMR alongside a Playlist, e.g.:
+#    [0240.10] OnlineGameSkill: Playlist=11 NewMMR=1633
+#    [0240.10] Skill: PlaylistId=13 MMR=1588
+SKILL_DIRECT_MMR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"""(?ix)
+        (?:playlist(?:id)?)\s*["']?\s*[:=]\s*\(?(?P<playlist>\d+)\)?
+        .*?
+        (?:new_?mmr|mmr|skillrating)\s*["']?\s*[:=]\s*\(?(?P<mmr>-?\d+(?:\.\d+)?)\)?
+        """
+    ),
+    re.compile(
+        r"""(?ix)
+        (?:new_?mmr|mmr|skillrating)\s*["']?\s*[:=]\s*\(?(?P<mmr>-?\d+(?:\.\d+)?)\)?
+        .*?
+        (?:playlist(?:id)?)\s*["']?\s*[:=]\s*\(?(?P<playlist>\d+)\)?
+        """
+    ),
+)
+
+# 3) Fallback Mu-only line (uses most recent playlist context from matchmaking logs).
+MU_ONLY_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    \b(?:skill)?mu\s*["']?\s*[:=]\s*\(?(?P<mu>-?\d+(?:\.\d+)?)\)?
+    (?:.*?sigma\s*["']?\s*[:=]\s*\(?(?P<sigma>\d+(?:\.\d+)?)\)?)?
+    """
+)
+
+# 4) Playlist context lines (matchmaking / lobby / join / rich presence), e.g.:
+#    [0031.83] Online: TryToPlayOnlineWithAntiCheat ControllerID=(-1) PlaylistId=(11)
+#    [0100.05] Matchmaking: StartSearch Playlist=11
+#    [0380.81] DevOnline: Set rich presence to: Doubles in AquaDome 0:09 (0 - 3) data: Playlist-11
+PLAYLIST_CONTEXT_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    (?:playlist(?:id)?)\s*["']?\s*(?:[:=]\s*\(?|-)(?P<playlist>\d+)\)?
+    """
+)
+
+# 5) Live Rich Presence score fallback:
+#    In-match (with clock):
+#      [0380.81] DevOnline: Set rich presence to: Doubles in AquaDome 0:09 (0 - 3) data: Playlist-11
+#    Post-match final (no clock):
+#      [1416.07] DevOnline: Set rich presence to: Doubles in DFH Stadium (Day) (4 - 0) data: Playlist-11
+RICH_PRESENCE_IN_MATCH_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Set\s+rich\s+presence\s+to:.*?\b\d+:\d+\s+\((?P<score_for>\d+)\s*-\s*(?P<score_against>\d+)\)\s+data:\s*Playlist-(?P<playlist>\d+)
+    """
+)
+
+RICH_PRESENCE_SCORE_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Set\s+rich\s+presence\s+to:.*?\((?P<score_for>\d+)\s*-\s*(?P<score_against>\d+)\)\s+data:\s*Playlist-(?P<playlist>\d+)
+    """
+)
+
+RICH_PRESENCE_MENU_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Set\s+rich\s+presence\s+to:\s*(?:Main\s+Menu|In\s+Training)\b
+    """
+)
+
+# 6) Ranked match lifecycle lines (guarantees early forfeits / instant leaves are never missed):
+RESERVATION_JOIN_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    (?:CheckReservation:|JoinGame:\s*StartJoin).*?Playlist=(?P<playlist>\d+).*?ReservationID="(?P<res_id>[^"]+)"
+    """
+)
+
+MATCH_ENDED_LOG_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    (?:Party:\s*Ranked\s+Game\s+Finished|ScriptLog:\s*Match\s+Ended\b)
+    """
+)
+
+EARLY_LEAVE_DISCONNECT_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    (?:RankedReconnectSave_TA_\d+\.ClearRankedReconnect\(\)|Browse:\s*MENU_Main_p\b)
+    """
+)
+
+REWARD_MATCH_ID_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    in\s+match\s+with\s+ID\s*=\s*(?P<match_id>[A-Za-z0-9_-]+)
+    """
+)
+
+LOCAL_PLAYER_NAME_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    DevNet:\s*(?:URL:\s*Adding\s+default\s+option|Browse:\s*MENU_Main_p\?closed\?)\s*Name=(?P<name>[^\s\r\n?]+)
+    """
+)

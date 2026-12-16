@@ -1,0 +1,822 @@
+"""Application entry point for Rocket League Session Tracker Overlay (EAC-Safe)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+
+from src.collectors.log_watcher import LogWatcherWorker
+from src.collectors.scoreboard_ocr import ScoreboardOcrResult, ScoreboardOcrWorker
+from src.collectors.simulator import SimulatorCollector
+from src.collectors.stats_api_client import StatsApiClientWorker
+from src.config import (
+    AppConfig,
+    default_app_data_dir,
+    ensure_stats_api_ini,
+    is_stats_api_enabled,
+    load_config,
+    save_config,
+)
+from src.database import TrackerDatabase
+from src.diagnostics import get_active_log_path, get_logger, setup_diagnostics
+from src.models import (
+    LiveScoreEvent,
+    MatchEndedEvent,
+    MatchStartedEvent,
+    SessionSnapshot,
+    SkillUpdateEvent,
+)
+from src.session_manager import SessionManager
+from src.system.autostart import is_autostart_enabled, set_autostart
+from src.system.game_watcher import GamePresenceWatcher
+from src.system.single_instance import SingleInstanceLock
+from src.ui.hotkeys import GlobalHotkeyManager
+from src.ui.overlay_window import OverlayWindow
+from src.ui.setup_dialog import FirstRunSetupDialog
+from src.ui.tray import TrackerTray
+
+
+class SessionQtBridge(QObject):
+    """Thread-safe Qt signal bridge between SessionManager and UI widgets."""
+
+    snapshot_updated = Signal(object)  # SessionSnapshot
+
+    def on_snapshot(self, snapshot: SessionSnapshot) -> None:
+        self.snapshot_updated.emit(snapshot)
+
+
+class TrackerController(QObject):
+    """Coordinates ultra-low-resource sleep mode, RL detection, hotkeys, workers, and UI."""
+
+    def __init__(
+        self,
+        app: QApplication,
+        config: AppConfig,
+        config_path: Path | None,
+        db: TrackerDatabase,
+        *,
+        simulate: bool = False,
+        debug_log: bool = False,
+        force_expanded: bool = False,
+        always_show: bool = False,
+    ) -> None:
+        super().__init__()
+        self._app = app
+        self._config = config
+        self._config_path = config_path
+        self._db = db
+        self._simulate = simulate
+        self._debug_log = debug_log
+        self._always_show = always_show
+        self._game_active = False
+        self._hotkeys_registered = False
+
+        # Compact mode is the default every time RL launches unless --expanded is passed.
+        initial_expanded = True if force_expanded else False
+
+        self._session = SessionManager(
+            db,
+            default_playlist_id=config.default_playlist_id,
+            session_timeout_hours=config.session_timeout_hours,
+            auto_detect_playlist=config.auto_detect_playlist,
+            start_new_on_init=False,
+        )
+
+        self._bridge = SessionQtBridge(self)
+        self._session.add_listener(self._bridge.on_snapshot)
+
+        self._overlay = OverlayWindow(
+            x=config.window_x,
+            y=config.window_y,
+            locked=config.locked,
+            expanded=initial_expanded,
+            auto_hide_in_match=config.auto_hide_in_match,
+            max_recent_matches=config.max_recent_matches,
+        )
+
+        autostart_now = is_autostart_enabled()
+        self._config.start_with_windows = autostart_now
+
+        self._tray = TrackerTray(
+            expanded=initial_expanded,
+            locked=config.locked,
+            auto_hide=config.auto_hide_in_match,
+            autostart_enabled=autostart_now,
+            auto_detect_playlist=config.auto_detect_playlist,
+            active_playlist_id=self._session.get_snapshot().active_playlist_id,
+            can_restore_previous=self._session.can_restore_previous,
+            game_active=False,
+            simulate_mode=simulate,
+            expand_hotkey=config.hotkey_toggle_expand,
+            lock_hotkey=config.hotkey_toggle_lock,
+            restore_hotkey=config.hotkey_restore_session,
+            parent=self,
+        )
+
+        self._hotkeys = GlobalHotkeyManager(self)
+        self._scoreboard_ocr = ScoreboardOcrWorker(self)
+        self._scoreboard_ocr.ocr_completed.connect(self._on_scoreboard_ocr_completed)
+        self._ocr_timers: list[QTimer] = []
+        self._ocr_scheduled_match_id: int | None = None
+        self._threads: list[QThread] = []
+        self._workers: list[object] = []
+        self._simulator: SimulatorCollector | None = None
+        self._game_watcher: GamePresenceWatcher | None = None
+
+        self._connect_signals()
+        self._tray.show()
+
+        if self._simulate:
+            self._enter_active_mode(start_fresh_session=True, reset_to_compact=not force_expanded)
+        elif self._always_show:
+            self._enter_active_mode(start_fresh_session=True, reset_to_compact=not force_expanded)
+        else:
+            # Option A: Resident sleep mode until Rocket League launches (0 workers, ~0% CPU).
+            self._overlay.set_game_active(False)
+            self._tray.set_game_active(False)
+            self._game_watcher = GamePresenceWatcher(
+                poll_interval_ms=self._config.game_poll_interval_ms,
+                parent=self,
+            )
+            self._game_watcher.game_started.connect(self._on_game_started)
+            self._game_watcher.game_stopped.connect(self._on_game_stopped)
+            running_now = self._game_watcher.start()
+            if not running_now:
+                print(
+                    "[RocketStats] Modo reposo en bandeja: esperando a que se abra Rocket League "
+                    "(0 hilos activos, ~0% CPU).",
+                    flush=True,
+                )
+
+    def _connect_signals(self) -> None:
+        self._bridge.snapshot_updated.connect(self._on_snapshot_updated)
+        self._overlay.position_changed.connect(self._on_position_changed)
+        self._overlay.playlist_selected.connect(self._on_manual_playlist_selected)
+
+        self._tray.toggle_expand_requested.connect(self.toggle_expanded)
+        self._tray.toggle_lock_requested.connect(self.toggle_locked)
+        self._tray.toggle_auto_hide_requested.connect(self.set_auto_hide)
+        self._tray.toggle_autostart_requested.connect(self.set_start_with_windows)
+        self._tray.playlist_auto_requested.connect(self._on_auto_playlist_selected)
+        self._tray.playlist_selected.connect(self._on_manual_playlist_selected)
+        self._tray.restore_session_requested.connect(self.restore_previous_session)
+        self._tray.new_session_requested.connect(self.start_new_session)
+        self._tray.sync_mmr_now_requested.connect(self._on_sync_mmr_now)
+        self._tray.setup_stats_api_requested.connect(self._on_setup_stats_api_gui)
+        self._tray.set_player_name_requested.connect(self._on_set_player_name_gui)
+        self._tray.open_data_folder_requested.connect(self._on_open_data_folder)
+        self._tray.open_logs_requested.connect(self._on_open_logs)
+        self._tray.simulate_match_requested.connect(self._on_simulate_single_match)
+        self._tray.simulate_restart_requested.connect(self._on_simulate_restart)
+        self._tray.quit_requested.connect(self._app.quit)
+
+    # ---- Sleep <-> Active lifecycle (Option A) ----
+    def _on_game_started(self) -> None:
+        get_logger().info("[Controller] Rocket League detectado -> activando overlay y nueva sesión.")
+        print("[RocketStats] Rocket League detectado -> iniciando nueva sesión y activando overlay.", flush=True)
+        self._enter_active_mode(start_fresh_session=True, reset_to_compact=True)
+
+    def _on_game_stopped(self) -> None:
+        get_logger().info("[Controller] Rocket League cerrado -> entrando en modo reposo.")
+        print("[RocketStats] Rocket League cerrado -> entrando en modo reposo (0 workers).", flush=True)
+        self._enter_sleep_mode()
+
+    def _enter_active_mode(
+        self,
+        *,
+        start_fresh_session: bool,
+        reset_to_compact: bool,
+    ) -> None:
+        if self._game_active:
+            return
+        self._game_active = True
+
+        if start_fresh_session:
+            self._session.on_game_launched()
+
+        if reset_to_compact:
+            self._overlay.set_expanded(False)
+
+        self._register_hotkeys()
+        self._start_collectors()
+
+        snapshot = self._session.get_snapshot()
+        self._overlay.update_snapshot(snapshot)
+        self._overlay.set_game_active(True)
+        self._tray.set_game_active(True, simulate_mode=self._simulate)
+        self._sync_tray(snapshot)
+
+    def _enter_sleep_mode(self) -> None:
+        if not self._game_active:
+            return
+        self._game_active = False
+
+        # Release global hotkeys while Rocket League is closed so F8/F9/F10 stay free
+        # for PyCharm and other desktop apps.
+        self._unregister_hotkeys()
+        self._stop_collectors()
+        self._session.on_game_closed()
+
+        self._overlay.set_game_active(False)
+        self._tray.set_game_active(False, simulate_mode=self._simulate)
+        self._sync_tray(self._session.get_snapshot())
+
+    # ---- Hotkeys (active only while RL / simulator is active) ----
+    def _register_hotkeys(self) -> None:
+        if self._hotkeys_registered:
+            return
+        self._hotkeys.install(self._app)
+        bindings = (
+            ("toggle_expand", self._config.hotkey_toggle_expand, self.toggle_expanded),
+            ("toggle_lock", self._config.hotkey_toggle_lock, self.toggle_locked),
+            ("restore_session", self._config.hotkey_restore_session, self.restore_previous_session),
+        )
+        for name, spec, cb in bindings:
+            ok = self._hotkeys.register(name, spec, cb)
+            if not ok:
+                print(
+                    f"[WARN] No se pudo registrar el atajo global {spec} "
+                    "(puede estar en uso por otra aplicación). Usa el menú de la bandeja.",
+                    flush=True,
+                )
+        self._hotkeys_registered = True
+
+    def _unregister_hotkeys(self) -> None:
+        if not self._hotkeys_registered:
+            return
+        self._hotkeys.unregister_all()
+        self._hotkeys_registered = False
+
+    # ---- Collectors (spawned on RL launch, stopped on RL close) ----
+    def _start_collectors(self) -> None:
+        if self._simulate:
+            print(
+                "[RocketStats] Modo SIMULADOR activo (GC2 ~1600 MMR, 2v2 + 3v3 + instant leave + MVP).",
+                flush=True,
+            )
+            sim = SimulatorCollector(self)
+            sim.skill_updated.connect(self._handle_skill_update)
+            sim.match_started.connect(self._handle_match_started)
+            sim.match_ended.connect(self._handle_match_ended)
+            sim.log_message.connect(lambda msg: print(msg, flush=True))
+            self._simulator = sim
+            sim.start()
+            return
+
+        # 1) Launch.log watcher worker in dedicated QThread
+        log_path = self._config.resolve_launch_log_path()
+        print(f"[RocketStats] Monitorizando Launch.log: {log_path}", flush=True)
+        log_thread = QThread(self)
+        log_worker = LogWatcherWorker(log_path, debug_log=self._debug_log)
+        log_worker.moveToThread(log_thread)
+        log_thread.started.connect(log_worker.run)
+        log_worker.skill_updated.connect(self._handle_skill_update)
+        log_worker.live_score_updated.connect(self._handle_live_score_update)
+        log_worker.match_started.connect(self._handle_match_started)
+        log_worker.match_ended.connect(self._handle_match_ended)
+        log_worker.training_state_changed.connect(self._handle_training_state)
+        log_worker.player_name_detected.connect(self._on_player_name_detected)
+        log_thread.start()
+        self._threads.append(log_thread)
+        self._workers.append(log_worker)
+
+        # 2) Local TAStatsAPI TCP client in dedicated QThread
+        print(
+            f"[RocketStats] Cliente Stats API local: "
+            f"{self._config.stats_api_host}:{self._config.stats_api_port}",
+            flush=True,
+        )
+        api_thread = QThread(self)
+        api_worker = StatsApiClientWorker(
+            host=self._config.stats_api_host,
+            port=self._config.stats_api_port,
+            local_player_name=self._config.local_player_name,
+            debug_log=self._debug_log,
+        )
+        api_worker.moveToThread(api_thread)
+        api_thread.started.connect(api_worker.run)
+        api_worker.match_started.connect(self._handle_match_started)
+        api_worker.match_ended.connect(self._handle_match_ended)
+        api_worker.connection_changed.connect(self._on_stats_api_connection)
+        api_thread.start()
+        self._threads.append(api_thread)
+        self._workers.append(api_worker)
+
+    def _stop_collectors(self) -> None:
+        self._cancel_ocr_timers()
+
+        if self._simulator is not None:
+            self._simulator.stop()
+            self._simulator.deleteLater()
+            self._simulator = None
+
+        for worker in self._workers:
+            stop_fn = getattr(worker, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
+
+        for thread in self._threads:
+            thread.quit()
+            thread.wait(2500)
+
+        self._workers.clear()
+        self._threads.clear()
+
+    def _on_stats_api_connection(self, connected: bool) -> None:
+        state = "conectado" if connected else "esperando partido"
+        print(f"[StatsAPI] Estado: {state}", flush=True)
+
+    def _handle_skill_update(self, event: SkillUpdateEvent) -> None:
+        self._session.handle_skill_update(event)
+
+    def _handle_live_score_update(self, event: LiveScoreEvent) -> None:
+        self._session.handle_live_score_update(event)
+        # Clockless post-match Rich Presence arrives (~+8.3s) right when the scoreboard MMR
+        # is fully visible: trigger an immediate OCR snapshot if the latest match is pending!
+        if event.is_final and not self._simulate and self._game_active:
+            self._trigger_ocr_if_needed(event.playlist_id, reason="final_rich_presence")
+
+    def _handle_training_state(self, in_training: bool) -> None:
+        self._session.set_in_training(in_training)
+
+    def _handle_match_started(self, event: MatchStartedEvent) -> None:
+        self._cancel_ocr_timers()
+        self._session.handle_match_started(event)
+
+    def _handle_match_ended(self, event: MatchEndedEvent) -> None:
+        snapshot = self._session.handle_match_ended(event)
+        if not self._simulate and self._game_active:
+            self._schedule_scoreboard_ocr(snapshot)
+
+    def _on_player_name_detected(self, name: str) -> None:
+        if not self._config.local_player_name.strip() and name.strip():
+            self._config.local_player_name = name.strip()
+            self._persist_config()
+
+    def _cancel_ocr_timers(self) -> None:
+        for timer in self._ocr_timers:
+            timer.stop()
+            timer.deleteLater()
+        self._ocr_timers.clear()
+        self._ocr_scheduled_match_id = None
+
+    def _trigger_ocr_if_needed(self, playlist_id: int, *, reason: str) -> None:
+        if not self._game_active or self._simulate:
+            return
+        snap = self._session.get_snapshot()
+        if not snap.matches:
+            return
+        latest = snap.matches[-1]
+        if latest.playlist_id != playlist_id:
+            return
+        if not latest.is_pending and (latest.result != "W" or latest.is_mvp):
+            return
+        player_name = self._config.local_player_name.strip()
+        if not player_name:
+            get_logger().info("[ScoreboardOCR] Omitido (%s): local_player_name vacío", reason)
+            return
+        pl_stats = snap.playlists.get(playlist_id)
+        expected_mmr = (
+            latest.mmr_before
+            if latest.mmr_before is not None
+            else (pl_stats.current_mmr if pl_stats is not None else None)
+        )
+        self._scoreboard_ocr.trigger_capture(
+            playlist_id=playlist_id,
+            player_name=player_name,
+            expected_mmr=expected_mmr,
+            expected_result=latest.result,
+            reason=reason,
+        )
+
+    def _schedule_scoreboard_ocr(self, snapshot: SessionSnapshot) -> None:
+        """Schedule post-match scoreboard OCR at +5.5s, +8.8s, and +12.5s."""
+        if not snapshot.matches:
+            return
+        last = snapshot.matches[-1]
+        if not last.is_pending and (last.result != "W" or last.is_mvp):
+            return
+        # Do NOT reset timers when a deduplicated second MatchEnded arrives for the same match.
+        if last.id is not None and self._ocr_scheduled_match_id == last.id and self._ocr_timers:
+            return
+
+        self._cancel_ocr_timers()
+        self._ocr_scheduled_match_id = last.id
+        target_pid = last.playlist_id
+
+        # Post-match scoreboard window (+6s, +10s, +14s, +18s) PLUS gentle menu checks
+        # (+28s, +42s, +58s) in case the user left early and opened Play -> Competitive in Main Menu.
+        for delay_ms in (6000, 10000, 14000, 18000, 28000, 42000, 58000):
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+
+            def _attempt(
+                pid: int = target_pid,
+                d_ms: int = delay_ms,
+                t: QTimer = timer,
+            ) -> None:
+                if t in self._ocr_timers:
+                    self._ocr_timers.remove(t)
+                t.deleteLater()
+                # Skip late menu checks if a new match has already started.
+                if d_ms >= 20000 and self._session.get_snapshot().in_match:
+                    return
+                self._trigger_ocr_if_needed(pid, reason=f"timer_{d_ms}ms")
+
+            timer.timeout.connect(_attempt)
+            self._ocr_timers.append(timer)
+            timer.start(delay_ms)
+
+    def _on_sync_mmr_now(self) -> None:
+        """Manual 1-click OCR sync from tray menu (works on scoreboard, TAB, or Competitive menu)."""
+        snap = self._session.get_snapshot()
+        pid = snap.active_playlist_id
+        player_name = self._config.local_player_name.strip()
+        if not player_name:
+            self._tray.show_message("RocketStats", "Configura tu nombre de jugador primero.")
+            return
+        pl_stats = snap.playlists.get(pid)
+        expected_mmr = pl_stats.current_mmr if pl_stats is not None else None
+        expected_result = snap.matches[-1].result if (snap.matches and snap.matches[-1].is_pending) else None
+        self._scoreboard_ocr.trigger_capture(
+            playlist_id=pid,
+            player_name=player_name,
+            expected_mmr=expected_mmr,
+            expected_result=expected_result,
+            reason="manual_tray",
+        )
+
+    def _on_scoreboard_ocr_completed(
+        self, playlist_id: int, result: ScoreboardOcrResult
+    ) -> None:
+        if result.is_mvp is True:
+            self._session.mark_latest_match_mvp(playlist_id, True)
+        if result.mmr is not None:
+            print(
+                f"[ScoreboardOCR] MMR sincronizado al finalizar partido (PL {playlist_id}): "
+                f"{result.mmr} (delta={result.delta}, mvp={result.is_mvp})",
+                flush=True,
+            )
+            self._session.handle_skill_update(
+                SkillUpdateEvent(
+                    playlist_id=playlist_id,
+                    mmr=result.mmr,
+                    observed_delta=result.delta,
+                    source="scoreboard_ocr",
+                )
+            )
+            self._cancel_ocr_timers()
+
+    def _on_snapshot_updated(self, snapshot: SessionSnapshot) -> None:
+        self._overlay.update_snapshot(snapshot)
+        self._sync_tray(snapshot)
+
+    def _sync_tray(self, snapshot: SessionSnapshot) -> None:
+        self._tray.sync_state(
+            expanded=self._overlay.is_expanded,
+            locked=self._overlay.is_locked,
+            auto_hide=self._config.auto_hide_in_match,
+            autostart_enabled=self._config.start_with_windows,
+            auto_detect_playlist=self._config.auto_detect_playlist,
+            active_playlist_id=snapshot.active_playlist_id,
+            can_restore_previous=snapshot.can_restore_previous,
+        )
+
+    def _persist_config(self) -> None:
+        save_config(self._config, self._config_path)
+
+    def toggle_expanded(self) -> None:
+        new_state = not self._overlay.is_expanded
+        self._overlay.set_expanded(new_state)
+        self._config.expanded = new_state
+        self._persist_config()
+        self._sync_tray(self._session.get_snapshot())
+
+    def toggle_locked(self) -> None:
+        new_state = not self._overlay.is_locked
+        self._overlay.set_locked(new_state)
+        self._config.locked = new_state
+        pos = self._overlay.pos()
+        self._config.window_x = pos.x()
+        self._config.window_y = pos.y()
+        self._persist_config()
+        self._sync_tray(self._session.get_snapshot())
+
+    def set_auto_hide(self, enabled: bool) -> None:
+        self._config.auto_hide_in_match = enabled
+        self._overlay.set_auto_hide(enabled)
+        self._persist_config()
+        self._sync_tray(self._session.get_snapshot())
+
+    def set_start_with_windows(self, enabled: bool) -> None:
+        ok = set_autostart(enabled)
+        if ok:
+            self._config.start_with_windows = enabled
+            self._persist_config()
+            msg = (
+                "RocketStats se iniciará automáticamente en reposo con Windows."
+                if enabled
+                else "Inicio automático con Windows desactivado."
+            )
+            self._tray.show_message("RocketStats", msg)
+        else:
+            self._tray.show_message(
+                "RocketStats",
+                "No se pudo modificar el inicio automático con Windows.",
+            )
+        self._sync_tray(self._session.get_snapshot())
+
+    def restore_previous_session(self) -> None:
+        """Restore the previous session (F10) if no match has started yet."""
+        if self._session.restore_previous_session():
+            print("[RocketStats] Última sesión restaurada correctamente (F10).", flush=True)
+            self._tray.show_message("RocketStats", "Última sesión restaurada.")
+        else:
+            print(
+                "[RocketStats] No se puede restaurar la sesión anterior "
+                "(ya comenzó un partido o no existe sesión previa con partidos).",
+                flush=True,
+            )
+
+    def _on_position_changed(self, x: int, y: int) -> None:
+        self._config.window_x = x
+        self._config.window_y = y
+        self._persist_config()
+
+    def _on_auto_playlist_selected(self) -> None:
+        self._config.auto_detect_playlist = True
+        self._session.set_auto_detect_playlist(True)
+        self._persist_config()
+        self._sync_tray(self._session.get_snapshot())
+
+    def _on_manual_playlist_selected(self, playlist_id: int) -> None:
+        self._config.auto_detect_playlist = False
+        self._config.default_playlist_id = playlist_id
+        self._session.set_auto_detect_playlist(False)
+        self._session.set_active_playlist(playlist_id)
+        self._persist_config()
+
+    def start_new_session(self) -> None:
+        self._session.start_new_session()
+        self._tray.show_message("RocketStats", "Nueva sesión iniciada.")
+
+    def _on_setup_stats_api_gui(self) -> None:
+        _path, changed, msg = ensure_stats_api_ini(
+            host=self._config.stats_api_host,
+            port=self._config.stats_api_port,
+            overwrite=True,
+        )
+        title = "Stats API activada" if changed else "Stats API de Rocket League"
+        QMessageBox.information(None, title, msg)
+
+    def _on_set_player_name_gui(self) -> None:
+        name, ok = QInputDialog.getText(
+            None,
+            "Nombre de jugador (MVP)",
+            "Tu nombre visible en Rocket League (usado como respaldo para detectar MVP):",
+            text=self._config.local_player_name,
+        )
+        if ok:
+            self._config.local_player_name = name.strip()
+            self._persist_config()
+            self._tray.show_message(
+                "RocketStats",
+                f"Nombre guardado: {self._config.local_player_name or '(automático)'}",
+            )
+
+    def _on_open_data_folder(self) -> None:
+        folder = (
+            self._config_path.parent
+            if self._config_path is not None
+            else default_app_data_dir()
+        )
+        folder.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+
+    def _on_open_logs(self) -> None:
+        log_file = get_active_log_path()
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        if not log_file.exists():
+            log_file.write_text("", encoding="utf-8")
+        if sys.platform == "win32":
+            os.startfile(str(log_file))  # type: ignore[attr-defined]
+
+    def _on_simulate_single_match(self) -> None:
+        if self._simulator is not None:
+            active_pid = self._session.get_snapshot().active_playlist_id
+            self._simulator.trigger_single_match(playlist_id=active_pid)
+
+    def _on_simulate_restart(self) -> None:
+        """Simulate closing and reopening Rocket League to test F10 restore live."""
+        if self._simulator is not None:
+            self._simulator.stop()
+        self._session.on_game_closed()
+        self._session.on_game_launched()
+        self._overlay.set_expanded(False)
+        self._tray.show_message(
+            "RocketStats (Simulador)",
+            "Reinicio de RL simulado: sesión nueva abierta. Pulsa F10 para restaurar la anterior.",
+        )
+
+    def shutdown(self) -> None:
+        """Cleanly unregister hotkeys, stop timers/workers, and close SQLite."""
+        if self._game_watcher is not None:
+            self._game_watcher.stop()
+
+        self._unregister_hotkeys()
+        self._stop_collectors()
+        if self._game_active:
+            self._session.on_game_closed()
+
+        self._tray.hide()
+        self._overlay.close()
+        self._persist_config()
+        self._db.close()
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="RocketStats",
+        description="Rocket League Session Tracker Overlay (EAC-Safe, PySide6 + SQLite)",
+    )
+    parser.add_argument(
+        "--simulate",
+        action="store_true",
+        help="Ejecuta el simulador GC2 (~1600 MMR) sin necesidad de abrir Rocket League.",
+    )
+    parser.add_argument(
+        "--debug-log",
+        action="store_true",
+        help="Imprime en consola las líneas de skill/matchmaking leídas de Launch.log.",
+    )
+    parser.add_argument(
+        "--expanded",
+        action="store_true",
+        help="Inicia el overlay directamente en modo expandido.",
+    )
+    parser.add_argument(
+        "--always-show",
+        action="store_true",
+        help="Mantiene el overlay activo aunque Rocket League no esté abierto.",
+    )
+    parser.add_argument(
+        "--setup-stats-api",
+        action="store_true",
+        help="Verifica o habilita TAStatsAPI.ini para la Stats API local oficial.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Usado con --setup-stats-api para activar PacketSendRate conservando el resto del archivo.",
+    )
+    parser.add_argument(
+        "--autostart",
+        choices=("on", "off"),
+        default=None,
+        help="Activa o desactiva el inicio automático con Windows (HKCU Run, sin admin).",
+    )
+    parser.add_argument(
+        "--player-name",
+        type=str,
+        default=None,
+        help="Tu nombre visible en Rocket League (respaldo para detectar MVP si la API no marca IsLocal).",
+    )
+    parser.add_argument(
+        "--no-wizard",
+        action="store_true",
+        help="Omite el asistente gráfico de configuración inicial.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Ruta personalizada a config.json.",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Ruta personalizada a la base de datos SQLite.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    config = load_config(args.config)
+
+    if args.player_name is not None:
+        config.local_player_name = args.player_name.strip()
+        save_config(config, args.config)
+
+    if args.setup_stats_api:
+        _path, _created, message = ensure_stats_api_ini(
+            host=config.stats_api_host,
+            port=config.stats_api_port,
+            overwrite=args.force,
+        )
+        print(message, flush=True)
+        return 0
+
+    if args.autostart is not None:
+        enabled = args.autostart == "on"
+        ok = set_autostart(enabled)
+        if ok:
+            config.start_with_windows = enabled
+            save_config(config, args.config)
+            print(
+                "Inicio automático con Windows ACTIVADO (modo reposo silencioso)."
+                if enabled
+                else "Inicio automático con Windows DESACTIVADO.",
+                flush=True,
+            )
+            return 0
+        print("Error: no se pudo actualizar el inicio automático de Windows.", flush=True)
+        return 1
+
+    instance_lock: SingleInstanceLock | None = None
+    if not args.simulate:
+        instance_lock = SingleInstanceLock()
+        if not instance_lock.acquire():
+            print("[RocketStats] Ya hay una instancia ejecutándose en la bandeja del sistema.", flush=True)
+            return 0
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("RocketStats Overlay")
+    app.setQuitOnLastWindowClosed(False)
+
+    # First-run friendly setup dialog (so friends running RocketStats.exe never need a terminal).
+    if not args.simulate and not args.no_wizard and not config.first_run_completed:
+        wizard = FirstRunSetupDialog(
+            stats_api_already_enabled=is_stats_api_enabled(port=config.stats_api_port),
+            autostart_default=True,
+            player_name=config.local_player_name,
+        )
+        if wizard.exec() == FirstRunSetupDialog.DialogCode.Accepted:
+            if wizard.enable_stats_api:
+                ensure_stats_api_ini(
+                    host=config.stats_api_host,
+                    port=config.stats_api_port,
+                    overwrite=True,
+                )
+            if set_autostart(wizard.enable_autostart):
+                config.start_with_windows = wizard.enable_autostart
+            config.local_player_name = wizard.player_name
+        config.first_run_completed = True
+        save_config(config, args.config)
+
+    db_path = args.db if args.db is not None else config.resolve_db_path()
+    log_base = args.config.parent if args.config is not None else None
+    setup_diagnostics(
+        log_path=(log_base / "logs" / "rocketstats.log") if log_base is not None else None,
+        console_echo=args.debug_log,
+    )
+    get_logger().info(
+        "[Startup] db=%s player=%s simulate=%s always_show=%s",
+        db_path,
+        config.local_player_name,
+        args.simulate,
+        args.always_show,
+    )
+    print(f"[RocketStats] Base de datos SQLite: {db_path}", flush=True)
+    db = TrackerDatabase(db_path)
+
+    controller = TrackerController(
+        app=app,
+        config=config,
+        config_path=args.config,
+        db=db,
+        simulate=args.simulate,
+        debug_log=args.debug_log,
+        force_expanded=args.expanded,
+        always_show=args.always_show,
+    )
+
+    def _on_quit() -> None:
+        controller.shutdown()
+        if instance_lock is not None:
+            instance_lock.release()
+
+    app.aboutToQuit.connect(_on_quit)
+
+    # Graceful Ctrl+C shutdown only when attached to a console (0 extra wakeups under pythonw.exe).
+    sigint_pulse: QTimer | None = None
+    if sys.stdout is not None and hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+        signal.signal(signal.SIGINT, lambda *_args: app.quit())
+        sigint_pulse = QTimer()
+        sigint_pulse.setInterval(1000)
+        sigint_pulse.timeout.connect(lambda: None)
+        sigint_pulse.start()
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

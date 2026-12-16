@@ -1,0 +1,767 @@
+"""Resilient local TCP client for Rocket League's official TAStatsAPI.ini socket."""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+from typing import Any
+
+from PySide6.QtCore import QObject, Signal
+
+from src.diagnostics import get_logger
+from src.models import MatchEndedEvent, MatchResult, MatchStartedEvent, utc_now
+
+_PLAYLIST_NAME_MAP: dict[str, int] = {
+    "1v1": 10,
+    "duel": 10,
+    "rankedduel": 10,
+    "ranked_duel": 10,
+    "2v2": 11,
+    "doubles": 11,
+    "rankeddoubles": 11,
+    "ranked_doubles": 11,
+    "3v3": 13,
+    "standard": 13,
+    "rankedstandard": 13,
+    "ranked_standard": 13,
+}
+
+_MATCH_START_EVENTS = {
+    "match_start",
+    "matchstart",
+    "match_started",
+    "matchstarted",
+    "match_created",
+    "matchcreated",
+    "match_initialized",
+    "matchinitialized",
+    "game_start",
+    "gamestart",
+    "game_started",
+    "gamestarted",
+    "gameinitialized",
+}
+
+_MATCH_END_EVENTS = {
+    "match_end",
+    "matchend",
+    "match_ended",
+    "matchended",
+    "game_end",
+    "gameend",
+    "game_ended",
+    "gameended",
+    "gameover",
+    "game_over",
+}
+
+
+def _coerce_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _decode_if_json_dict(value: Any) -> dict[str, Any]:
+    """Return dict directly or json.loads it when Rocket League double-encodes Data as a string."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                return {}
+    return {}
+
+
+def _flatten_envelope(raw_message: dict[str, Any]) -> dict[str, Any]:
+    """Flatten Event/Data (including JSON-string Data) and nested Game/game objects."""
+    nested = (
+        _decode_if_json_dict(raw_message.get("Data"))
+        if "Data" in raw_message
+        else _decode_if_json_dict(raw_message.get("data"))
+    )
+    game_nested = (
+        _decode_if_json_dict(nested.get("Game"))
+        if "Game" in nested
+        else _decode_if_json_dict(nested.get("game"))
+        if "game" in nested
+        else _decode_if_json_dict(raw_message.get("Game"))
+        if "Game" in raw_message
+        else _decode_if_json_dict(raw_message.get("game"))
+    )
+    # Priority: top-level > Data > Game
+    return {**game_nested, **nested, **raw_message}
+
+
+def _extract_players_list(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Extract players whether serialized as a JSON list or a dict keyed by player ID."""
+    for key in ("Players", "players"):
+        raw = payload.get(key)
+        if isinstance(raw, list):
+            return [p for p in raw if isinstance(p, dict)]
+        if isinstance(raw, dict):
+            return [p for p in raw.values() if isinstance(p, dict)]
+    return None
+
+
+def _extract_teams_list(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Extract teams whether serialized as a JSON list or a dict."""
+    for key in ("Teams", "teams"):
+        raw = payload.get(key)
+        if isinstance(raw, list):
+            return [t for t in raw if isinstance(t, dict)]
+        if isinstance(raw, dict):
+            return [t for t in raw.values() if isinstance(t, dict)]
+    return None
+
+
+def _extract_playlist_id(payload: dict[str, Any]) -> int | None:
+    for key in ("playlist_id", "playlistId", "PlaylistId", "playlist", "Playlist"):
+        if key not in payload:
+            continue
+        raw = payload[key]
+        as_int = _coerce_int(raw)
+        if as_int is not None:
+            return as_int
+        if isinstance(raw, str):
+            normalized = raw.strip().lower().replace(" ", "")
+            if normalized in _PLAYLIST_NAME_MAP:
+                return _PLAYLIST_NAME_MAP[normalized]
+    return None
+
+
+def _extract_scores_and_result(
+    payload: dict[str, Any],
+) -> tuple[int, int, MatchResult]:
+    """Extract (score_for, score_against, result) from flexible Stats API payloads."""
+    score_for = _coerce_int(
+        payload.get("score_for")
+        if payload.get("score_for") is not None
+        else payload.get("player_score")
+        if payload.get("player_score") is not None
+        else payload.get("my_team_score")
+        if payload.get("my_team_score") is not None
+        else payload.get("TeamScore")
+    )
+    score_against = _coerce_int(
+        payload.get("score_against")
+        if payload.get("score_against") is not None
+        else payload.get("opponent_score")
+        if payload.get("opponent_score") is not None
+        else payload.get("other_team_score")
+        if payload.get("other_team_score") is not None
+        else payload.get("OpponentScore")
+    )
+
+    # Support team-index format: blue_score/orange_score + local_team (0=blue, 1=orange)
+    if score_for is None or score_against is None:
+        blue = _coerce_int(
+            payload.get("blue_score")
+            if payload.get("blue_score") is not None
+            else payload.get("BlueScore")
+        )
+        orange = _coerce_int(
+            payload.get("orange_score")
+            if payload.get("orange_score") is not None
+            else payload.get("OrangeScore")
+        )
+        local_team = _coerce_int(
+            payload.get("local_team")
+            if payload.get("local_team") is not None
+            else payload.get("player_team")
+            if payload.get("player_team") is not None
+            else payload.get("LocalTeam")
+        )
+        if blue is not None and orange is not None:
+            if local_team == 1:
+                score_for, score_against = orange, blue
+            else:
+                score_for, score_against = blue, orange
+
+    # Support teams / Teams array or dict (top-level or flattened from Game/game):
+    # - [{"score": 3, "is_local": true}, {"score": 1, "is_local": false}]
+    # - Official MatchStatsExporter_TA: [{"TeamNum": 0, "Score": 3}, {"TeamNum": 1, "Score": 1}]
+    teams_raw = _extract_teams_list(payload)
+    if (score_for is None or score_against is None) and teams_raw:
+        local_entry = next(
+            (
+                t
+                for t in teams_raw
+                if isinstance(t, dict)
+                and (t.get("is_local") or t.get("local") or t.get("IsLocal"))
+            ),
+            None,
+        )
+        if local_entry is not None:
+            other_entry = next(
+                (t for t in teams_raw if isinstance(t, dict) and t is not local_entry),
+                None,
+            )
+            if other_entry is not None:
+                score_for = _coerce_int(
+                    local_entry.get("score")
+                    if local_entry.get("score") is not None
+                    else local_entry.get("Score")
+                    if local_entry.get("Score") is not None
+                    else local_entry.get("Goals")
+                    if local_entry.get("Goals") is not None
+                    else local_entry.get("goals")
+                )
+                score_against = _coerce_int(
+                    other_entry.get("score")
+                    if other_entry.get("score") is not None
+                    else other_entry.get("Score")
+                    if other_entry.get("Score") is not None
+                    else other_entry.get("Goals")
+                    if other_entry.get("Goals") is not None
+                    else other_entry.get("goals")
+                )
+        else:
+            local_team_num = _coerce_int(
+                payload.get("local_team")
+                if payload.get("local_team") is not None
+                else payload.get("LocalTeam")
+                if payload.get("LocalTeam") is not None
+                else payload.get("LocalTeamNum")
+            )
+            by_num: dict[int, int] = {}
+            for idx, entry in enumerate(teams_raw):
+                tnum = _coerce_int(
+                    entry.get("TeamNum")
+                    if entry.get("TeamNum") is not None
+                    else entry.get("team_num")
+                    if entry.get("team_num") is not None
+                    else entry.get("Team")
+                    if entry.get("Team") is not None
+                    else entry.get("team")
+                )
+                tscore = _coerce_int(
+                    entry.get("Score")
+                    if entry.get("Score") is not None
+                    else entry.get("score")
+                    if entry.get("score") is not None
+                    else entry.get("Goals")
+                    if entry.get("Goals") is not None
+                    else entry.get("goals")
+                )
+                if tscore is not None:
+                    by_num[tnum if tnum is not None else idx] = tscore
+            if 0 in by_num and 1 in by_num:
+                if local_team_num == 1:
+                    score_for, score_against = by_num[1], by_num[0]
+                else:
+                    score_for, score_against = by_num[0], by_num[1]
+
+    final_for = score_for if score_for is not None else 0
+    final_against = score_against if score_against is not None else 0
+
+    raw_result = payload.get("result") or payload.get("Result")
+    if isinstance(raw_result, str):
+        upper = raw_result.strip().upper()
+        if upper in ("W", "WIN", "VICTORY"):
+            return final_for, final_against, "W"
+        if upper in ("L", "LOSS", "LOSE", "DEFEAT"):
+            return final_for, final_against, "L"
+
+    for bool_key in ("won", "is_win", "bWon", "victory"):
+        if isinstance(payload.get(bool_key), bool):
+            return final_for, final_against, ("W" if payload[bool_key] else "L")
+
+    winner_team = _coerce_int(
+        payload.get("WinnerTeamNum")
+        if payload.get("WinnerTeamNum") is not None
+        else payload.get("winner_team_num")
+    )
+    local_team_num = _coerce_int(
+        payload.get("local_team")
+        if payload.get("local_team") is not None
+        else payload.get("LocalTeam")
+        if payload.get("LocalTeam") is not None
+        else payload.get("LocalTeamNum")
+    )
+    if winner_team is not None and local_team_num is not None:
+        return final_for, final_against, ("W" if winner_team == local_team_num else "L")
+
+    inferred: MatchResult = "W" if final_for > final_against else "L"
+    return final_for, final_against, inferred
+
+
+def _find_local_player(
+    players: list[Any],
+    local_player_name: str = "",
+) -> dict[str, Any] | None:
+    """Identify the local player's scoreboard entry from a Players list."""
+    target_name = local_player_name.strip().lower()
+    for entry in players:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("IsLocal") or entry.get("is_local") or entry.get("bIsLocal"):
+            return entry
+    if target_name:
+        for entry in players:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("Name") or entry.get("name") or "").strip().lower()
+            if name and name == target_name:
+                return entry
+    return None
+
+
+def _extract_player_team(player: dict[str, Any]) -> int | None:
+    return _coerce_int(
+        player.get("TeamNum")
+        if player.get("TeamNum") is not None
+        else player.get("team_num")
+        if player.get("team_num") is not None
+        else player.get("Team")
+        if player.get("Team") is not None
+        else player.get("team")
+    )
+
+
+def _extract_player_score(player: dict[str, Any]) -> int:
+    val = _coerce_int(
+        player.get("Score")
+        if player.get("Score") is not None
+        else player.get("score")
+    )
+    return val if val is not None else 0
+
+
+def _extract_is_mvp(
+    payload: dict[str, Any],
+    result: MatchResult,
+    *,
+    playlist_id: int | None = None,
+    local_player_name: str = "",
+) -> bool:
+    """Determine whether the local player earned MVP in a won match."""
+    if result != "W":
+        return False
+
+    # 1) Direct boolean flags (if sent by Stats API or custom bridge)
+    for key in ("is_mvp", "IsMVP", "bIsMVP", "isMvp"):
+        if isinstance(payload.get(key), bool):
+            return payload[key]
+    if isinstance(payload.get("mvp"), bool):
+        return payload["mvp"]
+    if isinstance(payload.get("MVP"), bool):
+        return payload["MVP"]
+
+    # 2) Explicit MVP player object or name
+    mvp_raw = payload.get("mvp_player") or payload.get("MVPPlayer") or payload.get("MVP")
+    if isinstance(mvp_raw, dict):
+        if mvp_raw.get("IsLocal") or mvp_raw.get("is_local") or mvp_raw.get("bIsLocal"):
+            return True
+        if local_player_name.strip():
+            mvp_name = str(mvp_raw.get("Name") or mvp_raw.get("name") or "").strip().lower()
+            if mvp_name and mvp_name == local_player_name.strip().lower():
+                return True
+    elif isinstance(mvp_raw, str) and local_player_name.strip():
+        if mvp_raw.strip().lower() == local_player_name.strip().lower():
+            return True
+
+    # 3) Derive MVP from official Rocket League scoreboard (`Players` list):
+    #    In team playlists (not 1v1), the winning team's top-scoring player is MVP.
+    if playlist_id == 10:
+        return False
+
+    players_raw = _extract_players_list(payload)
+    if not players_raw:
+        return False
+
+    local_player = _find_local_player(players_raw, local_player_name=local_player_name)
+    if local_player is None:
+        return False
+
+    local_team = _extract_player_team(local_player)
+    if local_team is None:
+        return False
+
+    teammates = [
+        p
+        for p in players_raw
+        if isinstance(p, dict) and _extract_player_team(p) == local_team
+    ]
+    # Require a team match (2+ teammates, or explicitly 2v2/3v3 even if a teammate left).
+    if len(teammates) < 2 and playlist_id not in (11, 13):
+        return False
+
+    local_score = _extract_player_score(local_player)
+    if local_score <= 0:
+        return False
+
+    max_team_score = max(_extract_player_score(p) for p in teammates)
+    return local_score >= max_team_score
+
+
+def parse_stats_api_message(
+    raw_message: dict[str, Any],
+    *,
+    local_player_name: str = "",
+) -> MatchStartedEvent | MatchEndedEvent | None:
+    """Convert a decoded JSON payload from TAStatsAPI into a domain event."""
+    if not isinstance(raw_message, dict):
+        return None
+
+    merged = _flatten_envelope(raw_message)
+
+    # If local_team isn't explicitly set, infer it from Players when available.
+    if (
+        merged.get("local_team") is None
+        and merged.get("LocalTeam") is None
+        and merged.get("LocalTeamNum") is None
+    ):
+        players_raw = _extract_players_list(merged)
+        if players_raw:
+            local_player = _find_local_player(players_raw, local_player_name=local_player_name)
+            if local_player is not None:
+                inferred_team = _extract_player_team(local_player)
+                if inferred_team is not None:
+                    merged["LocalTeamNum"] = inferred_team
+
+    event_name = str(
+        merged.get("event")
+        or merged.get("Event")
+        or merged.get("type")
+        or merged.get("Type")
+        or ""
+    ).strip().lower()
+    if ":" in event_name:
+        event_name = event_name.split(":", 1)[1].strip()
+
+    playlist_id = _extract_playlist_id(merged)
+    match_guid_raw = (
+        merged.get("MatchGuid")
+        or merged.get("MatchGUID")
+        or merged.get("match_guid")
+        or merged.get("match_id")
+    )
+    match_guid = str(match_guid_raw) if match_guid_raw else None
+
+    if event_name in _MATCH_START_EVENTS:
+        return MatchStartedEvent(
+            playlist_id=playlist_id,
+            match_guid=match_guid,
+            timestamp=utc_now(),
+        )
+
+    if event_name in _MATCH_END_EVENTS:
+        score_for, score_against, result = _extract_scores_and_result(merged)
+        is_mvp = _extract_is_mvp(
+            merged,
+            result,
+            playlist_id=playlist_id,
+            local_player_name=local_player_name,
+        )
+        return MatchEndedEvent(
+            playlist_id=playlist_id,
+            result=result,
+            score_for=score_for,
+            score_against=score_against,
+            match_guid=match_guid,
+            is_mvp=is_mvp,
+            timestamp=utc_now(),
+        )
+
+    return None
+
+
+class StatsApiSessionTracker:
+    """Stateful interpreter over the live TAStatsAPI stream.
+
+    Caches `Players`, `Teams`, and `LocalTeamNum` from periodic `UpdateState`
+    frames so that `MatchEnded` can accurately resolve both score and MVP status.
+    """
+
+    def __init__(self, *, local_player_name: str = "") -> None:
+        self._local_player_name = local_player_name
+        self._last_players: list[dict[str, Any]] = []
+        self._last_teams: list[dict[str, Any]] = []
+        self._local_team_num: int | None = None
+        self._last_playlist_id: int | None = None
+        self._current_match_guid: str | None = None
+        self._emitted_end_guids: set[str] = set()
+
+    def process_message(
+        self, raw_message: dict[str, Any]
+    ) -> MatchStartedEvent | MatchEndedEvent | None:
+        if not isinstance(raw_message, dict):
+            return None
+
+        merged = _flatten_envelope(raw_message)
+        event_name = str(
+            merged.get("event")
+            or merged.get("Event")
+            or merged.get("type")
+            or merged.get("Type")
+            or ""
+        ).strip().lower()
+        # Strip optional namespace prefixes like "game:update_state" / "game:match_ended".
+        if ":" in event_name:
+            event_name = event_name.split(":", 1)[1].strip()
+
+        if event_name in _MATCH_START_EVENTS:
+            self._last_players = []
+            self._last_teams = []
+            self._local_team_num = None
+            self._last_playlist_id = _extract_playlist_id(merged)
+            guid = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
+            self._current_match_guid = str(guid) if guid else None
+            return parse_stats_api_message(merged, local_player_name=self._local_player_name)
+
+        if event_name in ("updatestate", "update_state"):
+            players = _extract_players_list(merged)
+            if players:
+                self._last_players = players
+                local_p = _find_local_player(
+                    self._last_players, local_player_name=self._local_player_name
+                )
+                if local_p is not None:
+                    self._local_team_num = _extract_player_team(local_p)
+
+            teams = _extract_teams_list(merged)
+            if teams:
+                self._last_teams = teams
+
+            pl = _extract_playlist_id(merged)
+            if pl is not None:
+                self._last_playlist_id = pl
+
+            guid = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
+            if guid:
+                self._current_match_guid = str(guid)
+
+            is_ended = (
+                merged.get("IsMatchEnded") is True
+                or merged.get("bIsMatchEnded") is True
+                or merged.get("is_match_ended") is True
+            )
+            if is_ended:
+                if (
+                    self._current_match_guid is not None
+                    and self._current_match_guid in self._emitted_end_guids
+                ):
+                    return None
+                synthetic = dict(merged)
+                synthetic["Event"] = "MatchEnded"
+                if self._local_team_num is not None and synthetic.get("LocalTeamNum") is None:
+                    synthetic["LocalTeamNum"] = self._local_team_num
+                if self._last_playlist_id is not None and _extract_playlist_id(synthetic) is None:
+                    synthetic["PlaylistId"] = self._last_playlist_id
+                evt = parse_stats_api_message(
+                    synthetic, local_player_name=self._local_player_name
+                )
+                if isinstance(evt, MatchEndedEvent) and self._current_match_guid:
+                    self._emitted_end_guids.add(self._current_match_guid)
+                return evt
+            return None
+
+        if event_name in _MATCH_END_EVENTS:
+            enriched = dict(merged)
+            if not _extract_players_list(enriched) and self._last_players:
+                enriched["Players"] = self._last_players
+            if not _extract_teams_list(enriched) and self._last_teams:
+                enriched["Teams"] = self._last_teams
+            if (
+                enriched.get("LocalTeamNum") is None
+                and enriched.get("LocalTeam") is None
+                and enriched.get("local_team") is None
+                and self._local_team_num is not None
+            ):
+                enriched["LocalTeamNum"] = self._local_team_num
+            if _extract_playlist_id(enriched) is None and self._last_playlist_id is not None:
+                enriched["PlaylistId"] = self._last_playlist_id
+
+            evt = parse_stats_api_message(enriched, local_player_name=self._local_player_name)
+            if isinstance(evt, MatchEndedEvent):
+                guid_key = evt.match_guid or self._current_match_guid
+                if guid_key is not None:
+                    if guid_key in self._emitted_end_guids:
+                        return None
+                    self._emitted_end_guids.add(guid_key)
+            return evt
+
+        return None
+
+
+def decode_json_stream(buffer: str) -> tuple[list[dict[str, Any]], str]:
+    """Decode zero or more JSON objects from a streaming text buffer.
+
+    Handles both newline-delimited JSON and concatenated JSON objects cleanly.
+    Returns (decoded_objects, remaining_unparsed_buffer).
+    """
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, Any]] = []
+    idx = 0
+    length = len(buffer)
+
+    while idx < length:
+        while idx < length and buffer[idx] in " \t\r\n\x00":
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(buffer, idx)
+        except json.JSONDecodeError:
+            # Wait for more bytes unless the buffer contains garbage before '{'.
+            next_brace = buffer.find("{", idx + 1)
+            if buffer[idx] != "{" and next_brace != -1:
+                idx = next_brace
+                continue
+            break
+        if isinstance(obj, dict):
+            objects.append(obj)
+        idx = end_idx
+
+    return objects, buffer[idx:]
+
+
+class StatsApiClientWorker(QObject):
+    """Qt worker maintaining a resilient connection to 127.0.0.1:49123."""
+
+    match_started = Signal(object)  # MatchStartedEvent
+    match_ended = Signal(object)  # MatchEndedEvent
+    connection_changed = Signal(bool)
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 49123,
+        *,
+        local_player_name: str = "",
+        debug_log: bool = False,
+        reconnect_initial_sec: float = 2.0,
+        reconnect_max_sec: float = 5.0,
+    ) -> None:
+        super().__init__()
+        self._host = host
+        self._port = port
+        self._debug_log = debug_log
+        self._seen_debug_events: set[str] = set()
+        self._tracker = StatsApiSessionTracker(local_player_name=local_player_name)
+        self._reconnect_initial = reconnect_initial_sec
+        self._reconnect_max = reconnect_max_sec
+        self._stop_event = threading.Event()
+        self._active_socket: socket.socket | None = None
+        self._socket_lock = threading.Lock()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._socket_lock:
+            if self._active_socket is not None:
+                try:
+                    self._active_socket.close()
+                except OSError:
+                    pass
+
+    def run(self) -> None:
+        """Connect, read JSON events, and auto-reconnect if Rocket League restarts."""
+        backoff = self._reconnect_initial
+        connected = False
+
+        while not self._stop_event.is_set():
+            sock: socket.socket | None = None
+            try:
+                sock = socket.create_connection((self._host, self._port), timeout=2.0)
+                sock.settimeout(1.0)
+                with self._socket_lock:
+                    self._active_socket = sock
+
+                backoff = self._reconnect_initial
+                if not connected:
+                    connected = True
+                    self.connection_changed.emit(True)
+
+                self._read_loop(sock)
+            except OSError:
+                pass
+            finally:
+                with self._socket_lock:
+                    self._active_socket = None
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                if connected:
+                    connected = False
+                    self.connection_changed.emit(False)
+
+            if not self._stop_event.is_set():
+                self._stop_event.wait(backoff)
+                backoff = min(self._reconnect_max, backoff * 1.5)
+
+    def _read_loop(self, sock: socket.socket) -> None:
+        logger = get_logger()
+        buffer = ""
+        logged_update_sample = False
+        while not self._stop_event.is_set():
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue
+            if not chunk:
+                # Server closed connection (game exited).
+                return
+            buffer += chunk.decode("utf-8", errors="replace")
+            decoded, buffer = decode_json_stream(buffer)
+            for payload in decoded:
+                ev_name = str(
+                    payload.get("Event")
+                    or payload.get("event")
+                    or payload.get("Type")
+                    or payload.get("type")
+                    or ""
+                )
+                ev_low = ev_name.lower()
+                if ev_name:
+                    if "updatestate" in ev_low or "update_state" in ev_low:
+                        if not logged_update_sample:
+                            logged_update_sample = True
+                            flat = _flatten_envelope(payload)
+                            logger.info(
+                                "[StatsAPI] Sample %s decoded_keys=%s",
+                                ev_name,
+                                sorted(k for k in flat.keys() if k not in ("Event", "Data", "event", "data")),
+                            )
+                    elif "end" in ev_low or "created" in ev_low or "destroy" in ev_low:
+                        logger.info(
+                            "[StatsAPI] Raw %s: %s",
+                            ev_name,
+                            str(payload)[:400],
+                        )
+                if self._debug_log:
+                    if ev_name and (
+                        ev_name not in self._seen_debug_events or "end" in ev_low
+                    ):
+                        self._seen_debug_events.add(ev_name)
+                        print(f"[DEBUG-STATSAPI] {ev_name}: {str(payload)[:400]}", flush=True)
+                event = self._tracker.process_message(payload)
+                if isinstance(event, MatchStartedEvent):
+                    logger.info(
+                        "[StatsAPI] -> MatchStarted playlist=%s guid=%s",
+                        event.playlist_id,
+                        event.match_guid,
+                    )
+                    self.match_started.emit(event)
+                elif isinstance(event, MatchEndedEvent):
+                    logger.info(
+                        "[StatsAPI] -> MatchEnded playlist=%s result=%s score=%d-%d mvp=%s guid=%s",
+                        event.playlist_id,
+                        event.result,
+                        event.score_for,
+                        event.score_against,
+                        event.is_mvp,
+                        event.match_guid,
+                    )
+                    self.match_ended.emit(event)
