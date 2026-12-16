@@ -126,6 +126,7 @@ class TrackerController(QObject):
         self._ocr_scheduled_match_id: int | None = None
         self._threads: list[QThread] = []
         self._workers: list[object] = []
+        self._api_worker: StatsApiClientWorker | None = None
         self._simulator: SimulatorCollector | None = None
         self._game_watcher: GamePresenceWatcher | None = None
 
@@ -307,9 +308,11 @@ class TrackerController(QObject):
         api_thread.start()
         self._threads.append(api_thread)
         self._workers.append(api_worker)
+        self._api_worker = api_worker
 
     def _stop_collectors(self) -> None:
         self._cancel_ocr_timers()
+        self._api_worker = None
 
         if self._simulator is not None:
             self._simulator.stop()
@@ -355,9 +358,14 @@ class TrackerController(QObject):
             self._schedule_scoreboard_ocr(snapshot)
 
     def _on_player_name_detected(self, name: str) -> None:
-        if not self._config.local_player_name.strip() and name.strip():
-            self._config.local_player_name = name.strip()
-            self._persist_config()
+        cleaned = name.strip()
+        if not cleaned or cleaned == self._config.local_player_name:
+            return
+        self._config.local_player_name = cleaned
+        self._persist_config()
+        if self._api_worker is not None:
+            self._api_worker.set_local_player_name(cleaned)
+        get_logger().info("[Controller] Nombre de usuario detectado automáticamente: %s", cleaned)
 
     def _cancel_ocr_timers(self) -> None:
         for timer in self._ocr_timers:
@@ -585,6 +593,8 @@ class TrackerController(QObject):
         if ok:
             self._config.local_player_name = name.strip()
             self._persist_config()
+            if self._api_worker is not None:
+                self._api_worker.set_local_player_name(self._config.local_player_name)
             self._tray.show_message(
                 "RocketStats",
                 f"Nombre guardado: {self._config.local_player_name or '(automático)'}",
@@ -752,12 +762,11 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("RocketStats Overlay")
     app.setQuitOnLastWindowClosed(False)
 
-    # First-run friendly setup dialog (so friends running RocketStats.exe never need a terminal).
+    # First-run friendly setup dialog (zero username input — auto-detected on RL boot).
     if not args.simulate and not args.no_wizard and not config.first_run_completed:
         wizard = FirstRunSetupDialog(
             stats_api_already_enabled=is_stats_api_enabled(port=config.stats_api_port),
             autostart_default=True,
-            player_name=config.local_player_name,
         )
         if wizard.exec() == FirstRunSetupDialog.DialogCode.Accepted:
             if wizard.enable_stats_api:
@@ -768,7 +777,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             if set_autostart(wizard.enable_autostart):
                 config.start_with_windows = wizard.enable_autostart
-            config.local_player_name = wizard.player_name
         config.first_run_completed = True
         save_config(config, args.config)
 

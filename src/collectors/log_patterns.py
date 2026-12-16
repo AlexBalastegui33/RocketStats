@@ -162,8 +162,21 @@ REWARD_MATCH_ID_PATTERN: re.Pattern[str] = re.compile(
     """
 )
 
-LOCAL_PLAYER_NAME_PATTERN: re.Pattern[str] = re.compile(
-    r"""(?ix)
-    DevNet:\s*(?:URL:\s*Adding\s+default\s+option|Browse:\s*MENU_Main_p\?closed\?)\s*Name=(?P<name>[^\s\r\n?]+)
-    """
+# 7) Local player display name auto-detected on Rocket League boot (Steam & Epic):
+#    [0008.51] DevOnline: Logged in as 'AlexBalastegui'
+#    [0009.80] Party: HandleLocalPlayerLoginStatusChanged PlayerName=AlexBalastegui PlayerID=... IsPrimary=True
+#    [0111.33] DevNet: Browse: 13.38.52.209:9042/MENU_Main_p?Name=AlexBalastegui
+LOCAL_PLAYER_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"""(?ix)DevOnline:\s*Logged\s+in\s+as\s+'(?P<name>[^'\r\n]+)'"""),
+    re.compile(
+        r"""(?ix)
+        Party:\s*HandleLocalPlayerLoginStatusChanged\s+
+        PlayerName=(?P<name>.+?)\s+PlayerID=.*?\bIsPrimary=True\b
+        """
+    ),
+    re.compile(
+        r"""(?ix)
+        DevNet:\s*(?:URL:\s*Adding\s+default\s+option\s+|Browse:\s*[^\s\r\n]*?\?)Name=(?P<name>[^\s\r\n?]+)
+        """
+    ),
 )

@@ -492,6 +492,9 @@ class StatsApiSessionTracker:
         self._current_match_guid: str | None = None
         self._emitted_end_guids: set[str] = set()
 
+    def set_local_player_name(self, name: str) -> None:
+        self._local_player_name = name.strip()
+
     def process_message(
         self, raw_message: dict[str, Any]
     ) -> MatchStartedEvent | MatchEndedEvent | None:
@@ -654,6 +657,9 @@ class StatsApiClientWorker(QObject):
         self._stop_event = threading.Event()
         self._active_socket: socket.socket | None = None
         self._socket_lock = threading.Lock()
+
+    def set_local_player_name(self, name: str) -> None:
+        self._tracker.set_local_player_name(name)
 
     def stop(self) -> None:
         self._stop_event.set()

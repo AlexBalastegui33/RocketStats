@@ -145,3 +145,22 @@ def test_early_forfeit_champions_field_and_final_score_detection() -> None:
     assert len(final_scores) == 1
     assert final_scores[0].score_for == 4
     assert final_scores[0].score_against == 0
+
+
+def test_auto_detect_player_name_on_first_rocket_league_boot() -> None:
+    # 1) Steam / Epic login line with spaces at ~8.5s on boot
+    p1 = LaunchLogParser()
+    p1.parse_events("[0008.51] DevOnline: Logged in as 'Mi Amigo RL'")
+    assert p1.detected_player_name == "Mi Amigo RL"
+
+    # 2) Party HandleLocalPlayerLoginStatusChanged (ignores IsPrimary=False, accepts IsPrimary=True)
+    p2 = LaunchLogParser()
+    p2.parse_events(
+        "[0009.80] Party: HandleLocalPlayerLoginStatusChanged PlayerName=Guest2 PlayerID=Steam|1|1 LoginStatus=LS_LoggedIn IsPrimary=False IsInParty=False"
+    )
+    assert p2.detected_player_name is None
+
+    p2.parse_events(
+        "[0009.80] Party: HandleLocalPlayerLoginStatusChanged PlayerName=AlexBalastegui PlayerID=Steam|76561199047811285|0 LoginStatus=LS_LoggedIn IsPrimary=True IsInParty=False"
+    )
+    assert p2.detected_player_name == "AlexBalastegui"

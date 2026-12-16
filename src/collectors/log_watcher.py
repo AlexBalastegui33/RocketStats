@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, Signal
 from src.collectors.log_patterns import (
     DEBUG_LOG_KEYWORDS,
     EARLY_LEAVE_DISCONNECT_PATTERN,
-    LOCAL_PLAYER_NAME_PATTERN,
+    LOCAL_PLAYER_NAME_PATTERNS,
     MATCH_ENDED_LOG_PATTERN,
     MU_ONLY_PATTERN,
     PARTY_LEADER_MMR_PATTERN,
@@ -133,10 +133,14 @@ class LaunchLogParser:
             SkillUpdateEvent | LiveScoreEvent | MatchStartedEvent | MatchEndedEvent
         ] = []
 
-        # Auto-discover local player display name for MVP / scoreboard OCR.
-        name_match = LOCAL_PLAYER_NAME_PATTERN.search(cleaned)
-        if name_match:
-            self._detected_player_name = name_match.group("name").strip()
+        # Auto-discover local player display name on RL boot for MVP / scoreboard OCR.
+        for name_pat in LOCAL_PLAYER_NAME_PATTERNS:
+            name_match = name_pat.search(cleaned)
+            if name_match:
+                cand = name_match.group("name").strip()
+                if cand and cand.lower() != "none":
+                    self._detected_player_name = cand
+                break
 
         # Skill / MMR parsing (preserves exact parse_line behavior).
         skill_event = self.parse_line(cleaned)
