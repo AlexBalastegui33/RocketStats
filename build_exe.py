@@ -1,36 +1,50 @@
-"""Build script for RocketStats distributable ZIP (`RocketStats.exe` + editable `src/`).
+"""Build script for RocketStats portable bundle, release ZIPs, and RocketStatsInstaller.exe.
 
 Modes:
-- Full build (compile `RocketStats.exe` + `_internal/`, copy `src/`, create `dist/RocketStats.zip`):
+- Full build (app + ZIPs + RocketStatsInstaller.exe):
       python build_exe.py
-- Fast code update (NO recompiling `.exe` — only syncs `src/` and refreshes `dist/RocketStats.zip` in <1s):
+- Fast code update (NO recompiling .exe — syncs `src/` + regenerates ZIPs in <1s):
       python build_exe.py --update-only
+- Rebuild only the standalone installer/updater `.exe`:
+      python build_exe.py --installer-only
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import struct
 import subprocess
 import sys
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
+
+from src import RUNTIME_VERSION, __version__
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 ASSETS_DIR = PROJECT_ROOT / "assets"
 ICON_PATH = ASSETS_DIR / "rocketstats.ico"
 DIST_ROOT = PROJECT_ROOT / "dist"
 BUNDLE_DIR = DIST_ROOT / "RocketStats"
-ZIP_PATH = DIST_ROOT / "RocketStats.zip"
+FULL_ZIP_PATH = DIST_ROOT / "RocketStats.zip"
+SRC_ZIP_PATH = DIST_ROOT / "RocketStats-src.zip"
+INSTALLER_EXE_PATH = DIST_ROOT / "RocketStatsInstaller.exe"
+
+# User data folders/files MUST NEVER be packaged inside release ZIPs.
+EXCLUDED_USER_DATA: frozenset[str] = frozenset(
+    {"data", "logs", "config.json", "rocketstatsinstaller.exe"}
+)
 
 # Exclude `src` so Python code is ALWAYS loaded live from the editable `src/`
 # folder next to RocketStats.exe, plus exclude heavy unused Qt6 modules.
-EXCLUDED_MODULES: tuple[str, ...] = (
+EXCLUDED_APP_MODULES: tuple[str, ...] = (
     "src",
+    "installer",
     "PySide6.Qt3DAnimation",
     "PySide6.Qt3DCore",
     "PySide6.Qt3DExtras",
@@ -87,6 +101,17 @@ EXCLUDED_MODULES: tuple[str, ...] = (
     "tkinter",
     "unittest",
     "pydoc",
+)
+
+# Installer uses pure stdlib + tkinter -> exclude PySide6 completely so it stays tiny (~11 MB)!
+EXCLUDED_INSTALLER_MODULES: tuple[str, ...] = (
+    "PySide6",
+    "shiboken6",
+    "src",
+    "pytest",
+    "unittest",
+    "pydoc",
+    "sqlite3",
 )
 
 
@@ -163,8 +188,21 @@ def generate_ico(output_path: Path) -> Path:
     return output_path
 
 
-def sync_editable_src(bundle_dir: Path = BUNDLE_DIR) -> None:
-    """Copy clean `src/` Python files and README into `dist/RocketStats/`."""
+def write_version_metadata(bundle_dir: Path, version_tag: str | None = None) -> None:
+    tag = version_tag or f"v{__version__}"
+    payload = {
+        "version": tag,
+        "runtime_version": RUNTIME_VERSION,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    (bundle_dir / "version.json").write_text(
+        json.dumps(payload, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def sync_editable_src(bundle_dir: Path = BUNDLE_DIR, version_tag: str | None = None) -> None:
+    """Copy clean `src/` Python files, README, and version.json into `dist/RocketStats/`."""
     dst_src = bundle_dir / "src"
     if dst_src.exists():
         shutil.rmtree(dst_src)
@@ -176,24 +214,104 @@ def sync_editable_src(bundle_dir: Path = BUNDLE_DIR) -> None:
     readme = PROJECT_ROOT / "README.md"
     if readme.exists():
         shutil.copy2(readme, bundle_dir / "README.md")
+    write_version_metadata(bundle_dir, version_tag=version_tag)
 
 
-def create_release_zip(bundle_dir: Path = BUNDLE_DIR, zip_path: Path = ZIP_PATH) -> Path:
-    """Package `dist/RocketStats/` into `dist/RocketStats.zip` ready to share."""
-    if zip_path.exists():
-        zip_path.unlink()
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+def create_release_zips(
+    bundle_dir: Path = BUNDLE_DIR,
+    full_zip_path: Path = FULL_ZIP_PATH,
+    src_zip_path: Path = SRC_ZIP_PATH,
+) -> tuple[Path, Path]:
+    """Generate both `RocketStats.zip` (full) and `RocketStats-src.zip` (~50 KB code-only).
+
+    Strictly excludes user data (`data/`, `logs/`, `config.json`, `*.db*`, `*.log`).
+    """
+    for zp in (full_zip_path, src_zip_path):
+        if zp.exists():
+            zp.unlink()
+
+    with zipfile.ZipFile(
+        full_zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
+    ) as zfull:
         for file_path in sorted(bundle_dir.rglob("*")):
             if file_path.is_dir():
                 continue
-            if "__pycache__" in file_path.parts or file_path.suffix in (".pyc", ".pyo"):
+            rel = file_path.relative_to(bundle_dir)
+            if rel.parts[0].lower() in EXCLUDED_USER_DATA:
                 continue
-            arcname = Path(bundle_dir.name) / file_path.relative_to(bundle_dir)
-            zf.write(file_path, arcname.as_posix())
-    return zip_path
+            if "__pycache__" in rel.parts or file_path.suffix.lower() in (
+                ".pyc",
+                ".pyo",
+                ".db",
+                ".db-wal",
+                ".db-shm",
+                ".log",
+            ):
+                continue
+            arcname = Path(bundle_dir.name) / rel
+            zfull.write(file_path, arcname.as_posix())
+
+    with zipfile.ZipFile(
+        src_zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
+    ) as zsrc:
+        for rel_root in (bundle_dir / "src",):
+            for file_path in sorted(rel_root.rglob("*")):
+                if file_path.is_dir():
+                    continue
+                rel = file_path.relative_to(bundle_dir)
+                if "__pycache__" in rel.parts or file_path.suffix.lower() in (".pyc", ".pyo"):
+                    continue
+                zsrc.write(file_path, rel.as_posix())
+        for extra in ("README.md", "version.json"):
+            extra_path = bundle_dir / extra
+            if extra_path.is_file():
+                zsrc.write(extra_path, extra)
+
+    return full_zip_path, src_zip_path
 
 
-def build_bundle(*, update_only: bool = False) -> int:
+def build_installer_exe() -> int:
+    """Compile standalone `dist/RocketStatsInstaller.exe` (~11 MB, pure tkinter + stdlib)."""
+    if not ICON_PATH.exists():
+        generate_ico(ICON_PATH)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--windowed",
+        "--name",
+        "RocketStatsInstaller",
+        "--icon",
+        str(ICON_PATH),
+    ]
+    for mod in EXCLUDED_INSTALLER_MODULES:
+        cmd.extend(["--exclude-module", mod])
+    cmd.append(str(PROJECT_ROOT / "installer" / "installer_gui.py"))
+
+    print("[Build] Compilando instalador/actualizador dist/RocketStatsInstaller.exe...", flush=True)
+    result = subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=False)
+    if result.returncode == 0 and INSTALLER_EXE_PATH.exists():
+        size_mb = INSTALLER_EXE_PATH.stat().st_size / (1024 * 1024)
+        print(
+            f"[Build] ¡Instalador listo! {INSTALLER_EXE_PATH} ({size_mb:.1f} MB)",
+            flush=True,
+        )
+    return result.returncode
+
+
+def build_bundle(
+    *,
+    update_only: bool = False,
+    installer_only: bool = False,
+    version_tag: str | None = None,
+) -> int:
+    if installer_only:
+        return build_installer_exe()
+
     if update_only:
         exe_path = BUNDLE_DIR / "RocketStats.exe"
         if not exe_path.exists():
@@ -204,16 +322,15 @@ def build_bundle(*, update_only: bool = False) -> int:
             )
             return 1
         print("[Build] Sincronizando carpeta editable src/ (sin recompilar el .exe)...", flush=True)
-        sync_editable_src(BUNDLE_DIR)
-        zip_out = create_release_zip(BUNDLE_DIR, ZIP_PATH)
-        size_mb = zip_out.stat().st_size / (1024 * 1024)
-        print(f"[Build] ¡Actualizado! ZIP listo en: {zip_out} ({size_mb:.1f} MB)", flush=True)
+        sync_editable_src(BUNDLE_DIR, version_tag=version_tag)
+        full_zip, src_zip = create_release_zips(BUNDLE_DIR, FULL_ZIP_PATH, SRC_ZIP_PATH)
+        print(
+            f"[Build] ¡Actualizado!\n"
+            f"  - Full ZIP: {full_zip} ({full_zip.stat().st_size / (1024 * 1024):.1f} MB)\n"
+            f"  - Src ZIP:  {src_zip} ({src_zip.stat().st_size / 1024:.1f} KB)",
+            flush=True,
+        )
         return 0
-
-    # Clean old single-file dist\RocketStats.exe if it exists from an earlier build.
-    old_onefile = DIST_ROOT / "RocketStats.exe"
-    if old_onefile.exists() and old_onefile.is_file():
-        old_onefile.unlink()
 
     print("[Build] Generando icono assets/rocketstats.ico ...", flush=True)
     generate_ico(ICON_PATH)
@@ -231,7 +348,7 @@ def build_bundle(*, update_only: bool = False) -> int:
         "--icon",
         str(ICON_PATH),
     ]
-    for mod in EXCLUDED_MODULES:
+    for mod in EXCLUDED_APP_MODULES:
         cmd.extend(["--exclude-module", mod])
     cmd.append(str(PROJECT_ROOT / "launcher.py"))
 
@@ -240,31 +357,51 @@ def build_bundle(*, update_only: bool = False) -> int:
     if result.returncode != 0:
         return result.returncode
 
-    print("[Build] Copiando carpeta editable src/ junto a RocketStats.exe...", flush=True)
-    sync_editable_src(BUNDLE_DIR)
+    print("[Build] Copiando carpeta editable src/ y generando ZIPs de Release...", flush=True)
+    sync_editable_src(BUNDLE_DIR, version_tag=version_tag)
+    full_zip, src_zip = create_release_zips(BUNDLE_DIR, FULL_ZIP_PATH, SRC_ZIP_PATH)
 
-    print("[Build] Generando paquete ZIP distribuible dist/RocketStats.zip...", flush=True)
-    zip_out = create_release_zip(BUNDLE_DIR, ZIP_PATH)
-    size_mb = zip_out.stat().st_size / (1024 * 1024)
+    rc = build_installer_exe()
+    if rc != 0:
+        return rc
+
     print(
-        f"[Build] ¡Listo!\n"
-        f"  - Carpeta ejecutable: {BUNDLE_DIR}\n"
-        f"  - Código editable:    {BUNDLE_DIR / 'src'}\n"
-        f"  - ZIP para compartir: {zip_out} ({size_mb:.1f} MB)",
+        f"[Build] ¡Build completo!\n"
+        f"  - App portátil:       {BUNDLE_DIR}\n"
+        f"  - Full ZIP:           {full_zip} ({full_zip.stat().st_size / (1024 * 1024):.1f} MB)\n"
+        f"  - Src-only ZIP:       {src_zip} ({src_zip.stat().st_size / 1024:.1f} KB)\n"
+        f"  - Instalador/Updater: {INSTALLER_EXE_PATH} ({INSTALLER_EXE_PATH.stat().st_size / (1024 * 1024):.1f} MB)",
         flush=True,
     )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Empaqueta RocketStats en ZIP con .exe + src/ editable.")
+    parser = argparse.ArgumentParser(
+        description="Empaqueta RocketStats portátil, los ZIPs de Release y RocketStatsInstaller.exe."
+    )
     parser.add_argument(
         "--update-only",
         action="store_true",
-        help="Solo copia tus cambios de src/ y regenera RocketStats.zip sin recompilar el .exe.",
+        help="Solo copia cambios de src/ y regenera RocketStats.zip + RocketStats-src.zip (<1s).",
+    )
+    parser.add_argument(
+        "--installer-only",
+        action="store_true",
+        help="Compila únicamente dist/RocketStatsInstaller.exe.",
+    )
+    parser.add_argument(
+        "--version",
+        type=str,
+        default=None,
+        help="Etiqueta de versión para escribir en version.json (p. ej. v1.0.0).",
     )
     args = parser.parse_args(argv)
-    return build_bundle(update_only=args.update_only)
+    return build_bundle(
+        update_only=args.update_only,
+        installer_only=args.installer_only,
+        version_tag=args.version,
+    )
 
 
 if __name__ == "__main__":

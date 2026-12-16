@@ -19,18 +19,14 @@ def is_frozen_app() -> bool:
 
 
 def default_app_data_dir() -> Path:
-    """Return the persistent directory for config.json and data/tracker.db.
+    """Return the persistent directory for config.json, data/, and logs/.
 
-    - Packaged `.exe`: `%LOCALAPPDATA%\\RocketStats` (unless `portable.txt` sits next to the exe).
+    RocketStats is 100% portable:
+    - Packaged `.exe`: stores everything inside the folder next to `RocketStats.exe`.
     - Source / PyCharm: project root directory.
     """
     if is_frozen_app():
-        exe_dir = Path(sys.executable).resolve().parent
-        if (exe_dir / "portable.txt").exists():
-            return exe_dir
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
-        return base / "RocketStats"
+        return Path(sys.executable).resolve().parent
     return PROJECT_ROOT
 
 

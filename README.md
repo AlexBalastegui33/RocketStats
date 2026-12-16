@@ -122,44 +122,42 @@ pytest -v
 
 ---
 
-## Generar el paquete ZIP (`RocketStats.exe` + `src/` editable) y compartirlo
+## Instalación portátil y actualizaciones (`RocketStatsInstaller.exe`)
 
-RocketStats usa una arquitectura de **lanzador ligero (`RocketStats.exe`) + carpeta `src/` editable**:
+RocketStats es **100 % portátil**: todos los archivos del programa y los datos personales (`config.json`, `data/tracker.db`, `logs/`) viven **dentro de la carpeta que elija cada usuario**. No instala nada fuera de esa carpeta.
 
 ```text
-RocketStats/
-├── RocketStats.exe   ← Lanzador compilado (Windows lo autoinicia, sin consola)
-├── src/              ← Todo tu código Python en claro (editable SIN recompilar el .exe)
-├── _internal/        ← Runtime embebido de Python + PySide6 (no requiere instalar Python)
-└── README.md
+<CarpetaElegida>/
+├── RocketStats.exe      ← Lanzador ligero (sin consola, con icono)
+├── src/                 ← Código Python editable
+├── _internal/           ← Runtime embebido (Python + PySide6, sin instalar Python)
+├── version.json         ← Versión instalada para el actualizador
+├── config.json          ← Creado en el 1.er arranque (NUNCA tocado por el updater)
+├── data/tracker.db      ← Base de datos propia de cada usuario (NUNCA tocada)
+└── logs/rocketstats.log ← Logs propios de diagnóstico (NUNCA tocados)
 ```
 
-### Compilación y actualizaciones rápidas
-- **Compilación completa** (solo la primera vez, o si instalas una librería `pip` nueva):
+### Para tus amigos (0 pasos de terminal, sin bajar ZIPs manualmente)
+1. Descargan únicamente **`RocketStatsInstaller.exe`** desde la sección **Releases** de GitHub.
+2. Lo abren, eligen su carpeta (p. ej. `Documentos\RocketStats`) y pulsan **Instalar ahora**.
+   - *(La primera vez Windows SmartScreen puede pedir "Más información → Ejecutar de todas formas".)*
+3. Cuando saques una nueva versión, vuelven a abrir **`RocketStatsInstaller.exe`** apuntando a su misma carpeta y pulsan **Actualizar ahora**:
+   - Si solo cambiaste código en `src/`, descarga únicamente **`RocketStats-src.zip`** (~50 KB, tarda 1 segundo).
+   - **Nunca descarga ni toca `data/`, `logs/` ni `config.json`.**
+
+### Para ti: compilar y publicar una nueva versión en GitHub
+- **Compilar todo (app + ZIPs + `RocketStatsInstaller.exe`):**
   ```powershell
   .\.venv\Scripts\python.exe build_exe.py
   ```
-  Genera la carpeta `dist\RocketStats\` y el archivo listo para compartir **`dist\RocketStats.zip`**.
-
-- **Actualizar tras modificar cualquier archivo en `src/` (sin recompilar el `.exe`, tarda ~1 segundo):**
+- **Publicar una nueva Release en GitHub en 1 comando** (sube `RocketStatsInstaller.exe`, `RocketStats.zip` y `RocketStats-src.zip`):
   ```powershell
-  .\.venv\Scripts\python.exe build_exe.py --update-only
+  .\.venv\Scripts\python.exe publish_release.py v1.0.0 --notes "Primera versión portátil"
   ```
-  También puedes editar directamente cualquier `.py` dentro de `RocketStats\src\` y reiniciar `RocketStats.exe`: cargará tus cambios al instante.
+- **Para actualizaciones rápidas solo de código en `src/` (sin recompilar los `.exe`):**
+  ```powershell
+  .\.venv\Scripts\python.exe publish_release.py v1.0.1 --update-only --notes "Mejoras en overlay"
+  ```
 
-### ¿Qué tienes que pasarle a un amigo?
-- **La primera vez:** pásale **`dist\RocketStats.zip`**. No necesita instalar Python ni librerías.
-- **Para futuras actualizaciones tuyas:** basta con pasarle solo la carpeta **`src/`** (~50 KB) para que sustituya la suya (o el `RocketStats.zip` actualizado).
-
-### Qué hará tu amigo (0 pasos de terminal)
-1. **Descomprimir `RocketStats.zip`** completo en una carpeta fija (por ejemplo `Documentos\RocketStats\`).
-2. Hacer **doble clic** en `RocketStats.exe`.
-   - *(Si aparece Windows SmartScreen por ser un ejecutable sin firma digital comercial: "Más información" → "Ejecutar de todas formas".)*
-3. La primera vez aparecerá un asistente mínimo donde en **1 clic** se configuran:
-   - La Stats API oficial de Rocket League (`TAStatsAPI.ini`).
-   - El inicio automático con Windows (apuntando a `RocketStats.exe`, en reposo ~0 % CPU).
-   - Su nombre visible en Rocket League (opcional, para detectar MVPs).
-4. En Rocket League, poner el modo de pantalla en **Sin bordes (Borderless)** y reiniciar el juego una vez.
-
-> **Dónde guarda sus datos el `.exe`:** automáticamente en `%LOCALAPPDATA%\RocketStats\` (`config.json` y `data\tracker.db`), accesible en 1 clic desde la bandeja del sistema → **Configuración → Abrir carpeta de datos**. (Si se crea un archivo vacío `portable.txt` junto al `.exe`, guarda los datos en la misma carpeta.)
+> **Importante sobre visibilidad de GitHub:** Para que tus amigos puedan descargar desde `RocketStatsInstaller.exe` sin introducir ningún token de GitHub, el repositorio debe ser **Público** (o usar un repositorio público de Releases). Si el repositorio es privado, el instalador permite pegar un token de GitHub opcionalmente.
 
