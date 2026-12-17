@@ -492,7 +492,7 @@ def test_pending_match_shows_estimated_mmr_until_confirmed_and_keeps_db_exact() 
     mgr.on_game_launched(clock())
     mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1400, timestamp=clock.advance(seconds=5)))
 
-    # Match #1 ends (Win) -> pending with default ≈+9 estimate (1409)
+    # Match #1 ends (Win) -> pending with default ≈+10 estimate (1410)
     mgr.handle_match_ended(
         MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=1, timestamp=clock.advance(minutes=5))
     )
@@ -500,9 +500,9 @@ def test_pending_match_shows_estimated_mmr_until_confirmed_and_keeps_db_exact() 
     pl1 = snap1.playlists[11]
     assert pl1.pending_matches == 1
     assert pl1.current_mmr == 1400  # Confirmed MMR untouched
-    assert pl1.estimated_mmr == 1409
-    assert pl1.estimated_net_delta == 9
-    assert snap1.matches[0].estimated_mmr_delta == 9
+    assert pl1.estimated_mmr == 1410
+    assert pl1.estimated_net_delta == 10
+    assert snap1.matches[0].estimated_mmr_delta == 10
     assert snap1.matches[0].mmr_delta is None
 
     # DB must stay strictly exact (no estimated delta written to SQLite)
@@ -639,4 +639,67 @@ def test_searching_first_match_immediately_updates_playlist_and_mmr_on_overlay()
     assert snap_2v2.active_playlist_id == 11
     assert snap_2v2.active_playlist.start_mmr == 1396
     assert snap_2v2.active_playlist.current_mmr == 1396
+    db.close()
+
+
+def test_estimated_mmr_uses_last_5_matches_across_sessions_per_playlist() -> None:
+    """Estimate averages the last 5 reconciled matches of the same playlist (even from prior sessions), default ±10."""
+    clock = FakeClock()
+    db = TrackerDatabase(":memory:")
+    mgr = SessionManager(db, default_playlist_id=11, clock=clock)
+    mgr.on_game_launched(clock())
+
+    # Session 1: play 6 matches in 2v2 with deltas [+20, +11, -12, +11, -12, +14]
+    # Last 5 magnitudes are [11, 12, 11, 12, 14] -> avg = 60 / 5 = 12 (the older +20 must be ignored).
+    mmr = 1400
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=mmr, timestamp=clock.advance(seconds=5)))
+    for delta in (20, 11, -12, 11, -12, 14):
+        result = "W" if delta > 0 else "L"
+        mmr += delta
+        mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(seconds=10)))
+        mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result=result,
+                score_for=3 if result == "W" else 1,
+                score_against=1 if result == "W" else 3,
+                timestamp=clock.advance(minutes=5),
+            )
+        )
+        mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=mmr, timestamp=clock.advance(seconds=5)))
+
+    # Session 2 (next day): RL relaunches -> new session
+    mgr.on_game_closed(clock.advance(minutes=5))
+    mgr.on_game_launched(clock.advance(hours=10))
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=mmr, timestamp=clock.advance(seconds=5)))
+
+    # Pending Loss in 2v2 must use last-5 average from Session 1 (-12), NOT default -10
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="L", score_for=1, score_against=3, timestamp=clock.advance(minutes=5))
+    )
+    snap_2v2 = mgr.get_snapshot()
+    assert snap_2v2.playlists[11].estimated_mmr == mmr - 12
+    assert snap_2v2.matches[-1].estimated_mmr_delta == -12
+
+    # Pending Win in 3v3 (no prior 3v3 history) must use default +10, NOT 2v2's 12
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=13, mmr=1150, timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=13, timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=13, result="W", score_for=2, score_against=0, timestamp=clock.advance(minutes=5))
+    )
+    snap_3v3 = mgr.get_snapshot()
+    assert snap_3v3.playlists[13].estimated_mmr == 1160
+    assert snap_3v3.matches[-1].estimated_mmr_delta == 10
+
+    # Reconcile 2v2 Match #1 with -17 -> new last 5 for 2v2 = [12, 11, 12, 14, 17] -> avg = 13.2 -> 13
+    mmr -= 17
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=mmr, timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=4, score_against=2, timestamp=clock.advance(minutes=5))
+    )
+    snap_2v2_next = mgr.get_snapshot()
+    assert snap_2v2_next.playlists[11].estimated_mmr == mmr + 13
+    assert snap_2v2_next.matches[-1].estimated_mmr_delta == 13
     db.close()

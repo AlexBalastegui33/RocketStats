@@ -34,6 +34,13 @@ PRE_MATCH_END_SKILL_WINDOW = timedelta(seconds=30)
 # for the same match are merged instead of double-counted.
 MATCH_DEDUP_WINDOW = timedelta(seconds=45)
 
+# Default approximate per-match MMR delta when a playlist has no prior reconciled history.
+DEFAULT_ESTIMATED_DELTA = 10
+
+# Number of most recent reconciled matches in the same playlist (across sessions)
+# averaged to compute the pending ≈ MMR estimate.
+ESTIMATED_DELTA_LOOKBACK = 5
+
 
 class SessionManager:
     """Manages Rocket League session state across playlists and persists to SQLite."""
@@ -950,27 +957,14 @@ class SessionManager:
         return latest, count
 
     def _estimate_delta_magnitude(self, playlist_id: int) -> int:
-        """Estimate typical per-match MMR magnitude from recent reconciled deltas (default 9)."""
-        pl_mags = [
-            abs(m.mmr_delta)
-            for m in self._matches
-            if m.playlist_id == playlist_id
-            and m.status == "reconciled"
-            and m.mmr_delta is not None
-            and 5 <= abs(m.mmr_delta) <= 25
-        ]
-        if not pl_mags:
-            pl_mags = [
-                abs(m.mmr_delta)
-                for m in self._matches
-                if m.status == "reconciled"
-                and m.mmr_delta is not None
-                and 5 <= abs(m.mmr_delta) <= 25
-            ]
-        if not pl_mags:
-            return 9
-        avg = round(sum(pl_mags) / len(pl_mags))
-        return max(7, min(15, avg))
+        """Estimate per-match MMR magnitude from the last 5 reconciled matches in this playlist (default 10)."""
+        recent_deltas = self._db.get_recent_reconciled_deltas(
+            playlist_id, limit=ESTIMATED_DELTA_LOOKBACK
+        )
+        if not recent_deltas:
+            return DEFAULT_ESTIMATED_DELTA
+        mags = [abs(d) for d in recent_deltas]
+        return round(sum(mags) / len(mags))
 
     def get_snapshot(self) -> SessionSnapshot:
         """Build a consistent point-in-time snapshot for the UI."""
@@ -980,11 +974,14 @@ class SessionManager:
             playlist_ids.update(m.playlist_id for m in self._matches)
             playlist_ids.add(self._active_playlist_id)
 
-            est_mag_by_pl = {pid: self._estimate_delta_magnitude(pid) for pid in playlist_ids}
+            pending_playlists = {m.playlist_id for m in self._matches if m.status == "pending"}
+            est_mag_by_pl = {
+                pid: self._estimate_delta_magnitude(pid) for pid in pending_playlists
+            }
             snapshot_matches: list[MatchRecord] = []
             for m in self._matches:
                 if m.status == "pending":
-                    mag = est_mag_by_pl.get(m.playlist_id, 9)
+                    mag = est_mag_by_pl.get(m.playlist_id, DEFAULT_ESTIMATED_DELTA)
                     est_delta = mag if m.result == "W" else -mag
                     snapshot_matches.append(replace(m, estimated_mmr_delta=est_delta))
                 else:

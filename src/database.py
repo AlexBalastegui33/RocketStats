@@ -100,6 +100,9 @@ class TrackerDatabase:
                 CREATE INDEX IF NOT EXISTS idx_matches_session_playlist_status
                     ON matches (session_id, playlist_id, status);
 
+                CREATE INDEX IF NOT EXISTS idx_matches_playlist_status_id
+                    ON matches (playlist_id, status, id DESC);
+
                 CREATE INDEX IF NOT EXISTS idx_mmr_history_playlist_time
                     ON mmr_history (playlist_id, recorded_at);
                 """
@@ -494,6 +497,24 @@ class TrackerDatabase:
                     )
                 )
             return result
+
+    def get_recent_reconciled_deltas(self, playlist_id: int, limit: int = 5) -> list[int]:
+        """Return the most recent single-match reconciled MMR deltas for a playlist across all sessions."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT mmr_delta
+                FROM matches
+                WHERE playlist_id = ?
+                  AND status = 'reconciled'
+                  AND mmr_delta IS NOT NULL
+                  AND ABS(mmr_delta) BETWEEN 5 AND 25
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (playlist_id, limit),
+            ).fetchall()
+            return [int(r["mmr_delta"]) for r in rows]
 
     def has_match_guid(self, session_id: int, match_guid: str) -> bool:
         with self._lock:
