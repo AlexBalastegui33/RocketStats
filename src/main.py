@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.collectors.log_watcher import LogWatcherWorker
 from src.collectors.scoreboard_ocr import ScoreboardOcrResult, ScoreboardOcrWorker
@@ -36,6 +38,11 @@ from src.session_manager import SessionManager
 from src.system.autostart import is_autostart_enabled, set_autostart
 from src.system.game_watcher import GamePresenceWatcher
 from src.system.single_instance import SingleInstanceLock
+from src.system.update_checker import (
+    UpdateCheckResult,
+    check_for_updates,
+    find_local_installer,
+)
 from src.ui.hotkeys import GlobalHotkeyManager
 from src.ui.overlay_window import OverlayWindow
 from src.ui.setup_dialog import FirstRunSetupDialog
@@ -53,6 +60,8 @@ class SessionQtBridge(QObject):
 
 class TrackerController(QObject):
     """Coordinates ultra-low-resource sleep mode, RL detection, hotkeys, workers, and UI."""
+
+    _update_check_finished = Signal(object, str)  # (UpdateCheckResult | None, error_msg)
 
     def __init__(
         self,
@@ -76,6 +85,7 @@ class TrackerController(QObject):
         self._always_show = always_show
         self._game_active = False
         self._hotkeys_registered = False
+        self._checking_updates = False
 
         # Compact mode is the default every time RL launches unless --expanded is passed.
         initial_expanded = True if force_expanded else False
@@ -157,6 +167,7 @@ class TrackerController(QObject):
 
     def _connect_signals(self) -> None:
         self._bridge.snapshot_updated.connect(self._on_snapshot_updated)
+        self._update_check_finished.connect(self._on_update_check_finished)
         self._overlay.position_changed.connect(self._on_position_changed)
         self._overlay.playlist_selected.connect(self._on_manual_playlist_selected)
 
@@ -170,7 +181,7 @@ class TrackerController(QObject):
         self._tray.new_session_requested.connect(self.start_new_session)
         self._tray.sync_mmr_now_requested.connect(self._on_sync_mmr_now)
         self._tray.setup_stats_api_requested.connect(self._on_setup_stats_api_gui)
-        self._tray.set_player_name_requested.connect(self._on_set_player_name_gui)
+        self._tray.check_updates_requested.connect(self._on_check_updates_gui)
         self._tray.open_data_folder_requested.connect(self._on_open_data_folder)
         self._tray.open_logs_requested.connect(self._on_open_logs)
         self._tray.simulate_match_requested.connect(self._on_simulate_single_match)
@@ -583,22 +594,71 @@ class TrackerController(QObject):
         title = "Stats API activada" if changed else "Stats API de Rocket League"
         QMessageBox.information(None, title, msg)
 
-    def _on_set_player_name_gui(self) -> None:
-        name, ok = QInputDialog.getText(
-            None,
-            "Nombre de jugador (MVP)",
-            "Tu nombre visible en Rocket League (usado como respaldo para detectar MVP):",
-            text=self._config.local_player_name,
-        )
-        if ok:
-            self._config.local_player_name = name.strip()
-            self._persist_config()
-            if self._api_worker is not None:
-                self._api_worker.set_local_player_name(self._config.local_player_name)
-            self._tray.show_message(
-                "RocketStats",
-                f"Nombre guardado: {self._config.local_player_name or '(automático)'}",
+    def _on_check_updates_gui(self) -> None:
+        if self._checking_updates:
+            return
+        self._checking_updates = True
+        self._tray.show_message("RocketStats", "Comprobando actualizaciones en GitHub...")
+
+        def _worker() -> None:
+            try:
+                result = check_for_updates()
+                self._update_check_finished.emit(result, "")
+            except Exception as exc:
+                self._update_check_finished.emit(None, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_finished(
+        self, result: UpdateCheckResult | None, error_msg: str
+    ) -> None:
+        self._checking_updates = False
+        if error_msg or result is None:
+            QMessageBox.warning(
+                None,
+                "Comprobar actualizaciones",
+                f"No se pudo comprobar actualizaciones:\n{error_msg or 'Error desconocido'}",
             )
+            return
+
+        if not result.update_available:
+            QMessageBox.information(
+                None,
+                "RocketStats actualizado",
+                f"Ya tienes la última versión instalada ({result.current_version}).",
+            )
+            return
+
+        local_installer = find_local_installer()
+        action_hint = (
+            "¿Quieres abrir RocketStatsInstaller.exe ahora para actualizar?"
+            if local_installer is not None
+            else "¿Quieres abrir la descarga de RocketStatsInstaller.exe en el navegador?"
+        )
+        notes_block = f"\n\nNovedades:\n{result.notes}" if result.notes else ""
+        reply = QMessageBox.question(
+            None,
+            f"Nueva versión disponible ({result.latest_version})",
+            (
+                f"Versión actual: {result.current_version}\n"
+                f"Última versión: {result.latest_version}"
+                f"{notes_block}\n\n"
+                f"{action_hint}"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        if local_installer is not None:
+            try:
+                subprocess.Popen([str(local_installer)], cwd=str(local_installer.parent))
+                return
+            except OSError:
+                pass
+        if sys.platform == "win32":
+            os.startfile(result.release_url)  # type: ignore[attr-defined]
 
     def _on_open_data_folder(self) -> None:
         folder = (

@@ -59,7 +59,7 @@ class TrackerTray(QObject):
     new_session_requested = Signal()
     sync_mmr_now_requested = Signal()
     setup_stats_api_requested = Signal()
-    set_player_name_requested = Signal()
+    check_updates_requested = Signal()
     open_data_folder_requested = Signal()
     open_logs_requested = Signal()
     simulate_match_requested = Signal()
@@ -179,11 +179,11 @@ class TrackerTray(QObject):
         setup_api_action.triggered.connect(lambda _c: self.setup_stats_api_requested.emit())
         settings_menu.addAction(setup_api_action)
 
-        player_name_action = QAction("Nombre de jugador (MVP)...", settings_menu)
-        player_name_action.triggered.connect(
-            lambda _c: self.set_player_name_requested.emit()
+        check_updates_action = QAction("Comprobar actualizaciones...", settings_menu)
+        check_updates_action.triggered.connect(
+            lambda _c: self.check_updates_requested.emit()
         )
-        settings_menu.addAction(player_name_action)
+        settings_menu.addAction(check_updates_action)
 
         open_data_action = QAction("Abrir carpeta de datos (BD / config)", settings_menu)
         open_data_action.triggered.connect(

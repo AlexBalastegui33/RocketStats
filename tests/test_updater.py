@@ -151,3 +151,27 @@ def test_choose_update_plan_selects_src_only_when_runtime_matches() -> None:
     plan_upgrade = choose_update_plan(inst_old, rel)
     assert plan_upgrade.mode == "full"
     assert plan_upgrade.asset == full_asset
+
+
+def test_update_checker_version_comparison_and_local_installer(tmp_path: Path) -> None:
+    from src.system.update_checker import (
+        find_local_installer,
+        get_installed_version,
+        is_newer_version,
+    )
+
+    assert is_newer_version("v0.1", "v0.2") is True
+    assert is_newer_version("v0.1", "v0.1.1") is True
+    assert is_newer_version("v0.1", "v0.1") is False
+    assert is_newer_version("v0.2", "v0.1") is False
+    assert is_newer_version("v1.0", "v1.0.0") is False
+
+    app_dir = tmp_path / "RocketStats"
+    app_dir.mkdir()
+    (app_dir / "version.json").write_text('{"version": "v0.1"}\n', encoding="utf-8")
+    assert get_installed_version(app_dir) == "v0.1"
+    assert find_local_installer(app_dir) is None
+
+    installer_exe = app_dir / "RocketStatsInstaller.exe"
+    installer_exe.write_bytes(b"")
+    assert find_local_installer(app_dir) == installer_exe
