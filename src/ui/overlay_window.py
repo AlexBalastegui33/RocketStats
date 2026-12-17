@@ -383,7 +383,7 @@ class OverlayWindow(QWidget):
     playlist_selected = Signal(int)
 
     SCALE_STEP = 0.05
-    BASE_WIDTH = 432
+    BASE_WIDTH = 372
 
     def __init__(
         self,
@@ -439,7 +439,7 @@ class OverlayWindow(QWidget):
         self._card = QFrame(self)
         self._card.setObjectName("hudCard")
         self._card_layout = QVBoxLayout(self._card)
-        self._card_layout.setContentsMargins(14, 9, 14, 9)
+        self._card_layout.setContentsMargins(12, 9, 12, 9)
         self._card_layout.setSpacing(8)
         self._root_layout.addWidget(self._card)
 
@@ -450,6 +450,7 @@ class OverlayWindow(QWidget):
 
         self._pill_label = QLabel(self._card)
         self._pill_label.setTextFormat(Qt.TextFormat.RichText)
+        self._pill_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._pill_label.setWordWrap(True)
         self._pill_label.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -524,8 +525,9 @@ class OverlayWindow(QWidget):
         # Placed strictly BELOW the overlay so toggling F9/F10 never shifts horizontal width.
         self._footer_bar = QWidget(self._card)
         self._footer_layout = QHBoxLayout(self._footer_bar)
-        self._footer_layout.setContentsMargins(0, 2, 14, 0)
+        self._footer_layout.setContentsMargins(0, 2, 0, 0)
         self._footer_layout.setSpacing(6)
+        self._footer_layout.addStretch(1)
 
         self._restore_badge = QLabel("F10: restaurar", self._footer_bar)
         self._restore_badge.setObjectName("restoreBadge")
@@ -675,14 +677,14 @@ class OverlayWindow(QWidget):
 
         # Fixed horizontal width locked strictly to the user's F9 scale:
         # all extra content (F8 panel, F9/F10 footer, MVP/pending text) grows vertically downward.
-        fixed_w = self._px(self.BASE_WIDTH, minimum=280)
+        fixed_w = self._px(self.BASE_WIDTH, minimum=230)
         self._card.setFixedWidth(fixed_w)
 
         # Scaled layouts
         self._card_layout.setContentsMargins(
-            self._px(14, minimum=8),
+            self._px(12, minimum=6),
             self._px(9, minimum=5),
-            self._px(14, minimum=8),
+            self._px(12, minimum=6),
             self._px(9, minimum=5),
         )
         self._card_layout.setSpacing(self._px(8, minimum=4))
@@ -691,7 +693,7 @@ class OverlayWindow(QWidget):
         self._footer_layout.setContentsMargins(
             0,
             self._px(2, minimum=1),
-            self._px(14, minimum=10) if not self._locked else 0,
+            0,
             0,
         )
         self._footer_layout.setSpacing(self._px(6, minimum=3))
@@ -924,23 +926,23 @@ class OverlayWindow(QWidget):
         else:
             curr_str = "—"
         wr_str = f"{pl.win_rate:.0f}%" if pl.matches_played > 0 else "—"
-        mvp_str = (
-            f"  •  <span style='color:{COLOR_MVP};'>★ {pl.mvps} MVP</span>"
-            if pl.mvps > 0
-            else ""
-        )
-        pending_str = (
-            f"  •  <span style='color:{COLOR_PENDING};'>{pl.pending_matches} pend.</span>"
-            if pl.pending_matches > 0
-            else ""
-        )
+        extra_badges: list[str] = []
+        if pl.mvps > 0:
+            extra_badges.append(
+                f"<span style='color:{COLOR_MVP};'>★&nbsp;{pl.mvps}&nbsp;MVP</span>"
+            )
+        if pl.pending_matches > 0:
+            extra_badges.append(
+                f"<span style='color:{COLOR_PENDING};'>{pl.pending_matches}&nbsp;pend.</span>"
+            )
+        extra_line = f"<br/>{' • '.join(extra_badges)}" if extra_badges else ""
         return (
             f"<span style='color:{COLOR_TEXT_SECONDARY};'>"
-            f"Inicio <b style='color:{COLOR_TEXT_PRIMARY};'>{start_str}</b> → "
+            f"Inicio&nbsp;<b style='color:{COLOR_TEXT_PRIMARY};'>{start_str}</b>&nbsp;→&nbsp;"
             f"<b style='color:{COLOR_TEXT_PRIMARY};'>{curr_str}</b>"
-            f"  •  WR <b style='color:{COLOR_TEXT_PRIMARY};'>{wr_str}</b>"
-            f"  •  Sesión: <b style='color:{COLOR_TEXT_PRIMARY};'>{total_matches}</b>"
-            f"{mvp_str}{pending_str}</span>"
+            f" • WR&nbsp;<b style='color:{COLOR_TEXT_PRIMARY};'>{wr_str}</b>"
+            f" • Sesión:&nbsp;<b style='color:{COLOR_TEXT_PRIMARY};'>{total_matches}</b>"
+            f"{extra_line}</span>"
         )
 
     def _update_playlist_buttons(self, active_playlist_id: int) -> None:

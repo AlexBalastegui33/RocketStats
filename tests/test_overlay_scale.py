@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from src.config import MAX_UI_SCALE, MIN_UI_SCALE, AppConfig, clamp_ui_scale, load_config, save_config
@@ -224,6 +225,36 @@ def test_f9_and_f10_footer_appears_below_without_widening_overlay(qapp: QApplica
     overlay.update_snapshot(snap_no_restore)
     locked_size = overlay.sizeHint()
     assert overlay._footer_bar.isHidden() is True
+    assert overlay._pill_label.alignment() == Qt.AlignmentFlag.AlignCenter
+
+    # +4/5 extra characters (3-digit delta, 2-digit W-L and streak) stay on 1 line with same fixed width
+    pl_wide = PlaylistSessionStats(
+        playlist_id=11,
+        short_name="2v2",
+        display_name="Ranked 2v2",
+        start_mmr=1512,
+        current_mmr=1407,
+        wins=12,
+        losses=10,
+        streak_type="W",
+        streak_count=10,
+        mmr_history=[1512, 1407],
+    )
+    snap_wide = SessionSnapshot(
+        session_id=2,
+        started_at=datetime.now(timezone.utc),
+        last_activity_at=datetime.now(timezone.utc),
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=22,
+        playlists={11: pl_wide},
+        matches=[],
+        can_restore_previous=False,
+    )
+    overlay.update_snapshot(snap_wide)
+    wide_size = overlay.sizeHint()
+    assert wide_size.width() == locked_size.width()
+    assert wide_size.height() == locked_size.height()
 
     # Show F10 restore badge -> appears BELOW (taller, NOT wider!)
     snap_restore = SessionSnapshot(
