@@ -78,6 +78,7 @@ class MatchRecord:
     played_at: datetime
     match_guid: str | None = None
     is_mvp: bool = False
+    estimated_mmr_delta: int | None = None
 
     @property
     def playlist_label(self) -> str:
@@ -112,6 +113,8 @@ class PlaylistSessionStats:
     streak_count: int = 0
     mmr_history: list[int] = field(default_factory=list)
     pending_matches: int = 0
+    estimated_mmr: int | None = None
+    estimated_net_delta: int | None = None
 
     @property
     def matches_played(self) -> int:
@@ -178,7 +181,7 @@ class SessionSnapshot:
 
 @dataclass(frozen=True)
 class SkillUpdateEvent:
-    """Emitted when Launch.log or Scoreboard OCR reports a player's skill/MMR update."""
+    """Emitted when Launch.log or an API source reports a player's skill/MMR update."""
 
     playlist_id: int
     mmr: int
@@ -208,6 +211,7 @@ class MatchEndedEvent:
     score_against: int
     match_guid: str | None = None
     is_mvp: bool = False
+    estimated_mmr_delta: int | None = None
     timestamp: datetime = field(default_factory=utc_now)
 
 

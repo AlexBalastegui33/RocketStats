@@ -32,6 +32,21 @@ def default_app_data_dir() -> Path:
 
 DEFAULT_CONFIG_PATH = default_app_data_dir() / "config.json"
 
+MIN_UI_SCALE = 0.65
+MAX_UI_SCALE = 2.00
+
+
+def clamp_ui_scale(value: object, default: float = 1.0) -> float:
+    """Clamp and round overlay UI scale factor to a safe readable range."""
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if numeric != numeric:  # NaN guard
+        return default
+    clamped = max(MIN_UI_SCALE, min(MAX_UI_SCALE, numeric))
+    return round(clamped, 2)
+
 
 def default_rocket_league_dir() -> Path:
     """Return the standard Rocket League user documents directory on Windows."""
@@ -56,6 +71,7 @@ class AppConfig:
 
     window_x: int = 24
     window_y: int = 24
+    ui_scale: float = 1.0
     locked: bool = True
     expanded: bool = False
     auto_hide_in_match: bool = False
@@ -73,6 +89,7 @@ class AppConfig:
     game_poll_interval_ms: int = 3000
     start_with_windows: bool = False
     first_run_completed: bool = False
+    scoreboard_ocr_enabled: bool = True
     max_recent_matches: int = 8
 
     def resolve_launch_log_path(self) -> Path:
@@ -105,6 +122,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     defaults = asdict(AppConfig())
     filtered = {k: v for k, v in raw_data.items() if k in defaults}
     merged = {**defaults, **filtered}
+    merged["ui_scale"] = clamp_ui_scale(merged.get("ui_scale", 1.0))
     try:
         return AppConfig(**merged)
     except TypeError:

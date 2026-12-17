@@ -1,10 +1,10 @@
-"""Unit tests for the EAC-safe post-match scoreboard OCR parser."""
+"""Unit tests for the lean, scoreboard-only post-match OCR confirmer."""
 
 from __future__ import annotations
 
 from src.collectors.scoreboard_ocr import (
     OcrLine,
-    parse_competitive_menu_ocr_lines,
+    is_main_menu_or_searching,
     parse_scoreboard_ocr_lines,
 )
 
@@ -51,7 +51,7 @@ def test_parse_scoreboard_ocr_loss_and_plausibility_guards() -> None:
     assert res.delta == -16
     assert res.is_mvp is None
 
-    # Wrong direction (OCR misread a negative delta on a Win) must be rejected!
+    # Wrong direction (negative delta on a Win) must be rejected.
     rejected = parse_scoreboard_ocr_lines(
         loss_lines,
         player_name="AlexBalastegui",
@@ -60,17 +60,8 @@ def test_parse_scoreboard_ocr_loss_and_plausibility_guards() -> None:
     )
     assert rejected is None
 
-    # Non-scoreboard menu text must be ignored.
-    menu_lines = [
-        OcrLine(x=100.0, y=200.0, h=24.0, text="PLAY ONLINE"),
-        OcrLine(x=100.0, y=240.0, h=24.0, text="[ESTA] AlexBalastegui"),
-    ]
-    assert parse_scoreboard_ocr_lines(menu_lines, player_name="AlexBalastegui") is None
 
-
-def test_parse_merged_single_line_ocr_from_real_logs() -> None:
-    """Reproduces exact lines from rocketstats.log where OCR merges MMR + name + MVP."""
-    # Match #1 log line: '+13 1455 [ESTA] AlexBalastegui @ 937'
+def test_parse_merged_single_line_ocr() -> None:
     lines_m1 = [
         OcrLine(x=400.0, y=60.0, h=20.0, text="SCOREBOARD"),
         OcrLine(x=520.0, y=140.0, h=18.0, text="SCORE"),
@@ -87,38 +78,63 @@ def test_parse_merged_single_line_ocr_from_real_logs() -> None:
     assert r1.delta == 13
     assert r1.is_mvp is True
 
-    # Match #5 log line: '+12 1428 [ESTA] AlexBalastegui'
-    lines_m5 = [
+    # Real bug from rocketstats.log line 120: prior un-reconciled -12 Loss left expected_mmr=1450,
+    # then current Win gave '+11 1449' (1449 < 1450!). Explicit +11 delta MUST be accepted!
+    lines_m3 = [
         OcrLine(x=400.0, y=60.0, h=20.0, text="SCOREBOARD"),
-        OcrLine(x=120.0, y=190.0, h=28.0, text="+12 1428 [ESTA] AlexBalastegui"),
+        OcrLine(x=520.0, y=140.0, h=18.0, text="SCORE"),
+        OcrLine(x=120.0, y=190.0, h=28.0, text="+11 1449 [ESTA] AlexBalastegui"),
     ]
-    r5 = parse_scoreboard_ocr_lines(
-        lines_m5,
+    r3 = parse_scoreboard_ocr_lines(
+        lines_m3,
         player_name="AlexBalastegui",
-        expected_mmr=1416,
+        expected_mmr=1450,
         expected_result="W",
     )
-    assert r5 is not None
-    assert r5.mmr == 1428
-    assert r5.delta == 12
+    assert r3 is not None
+    assert r3.mmr == 1449
+    assert r3.delta == 11
 
 
-def test_parse_competitive_menu_card_mmr() -> None:
-    """Reproduces exact Play -> Competitive card OCR from rocketstats.log line 70."""
-    lines = [
-        OcrLine(x=420.0, y=180.0, h=22.0, text="DOUBLES"),
-        OcrLine(x=430.0, y=220.0, h=20.0, text="GRAND CHAMPION I"),
-        OcrLine(x=430.0, y=250.0, h=18.0, text="DIVISION I"),
-        OcrLine(x=430.0, y=290.0, h=20.0, text="2v2"),
-        OcrLine(x=440.0, y=330.0, h=24.0, text="1442 .i-"),
-        OcrLine(x=900.0, y=290.0, h=20.0, text="HOOPS"),
-        OcrLine(x=900.0, y=330.0, h=24.0, text="757 .i-"),
+def test_competitive_menu_screens_are_strictly_ignored() -> None:
+    """Menus (e.g. Competitive playlist cards with 1438/757) must ALWAYS return None."""
+    menu_lines = [
+        OcrLine(x=90.0, y=30.0, h=30.0, text="COMPETITIVE"),
+        OcrLine(x=90.0, y=65.0, h=26.0, text="UNRANKED"),
+        OcrLine(x=760.0, y=130.0, h=22.0, text="1438"),
+        OcrLine(x=480.0, y=318.0, h=22.0, text="DOUBLES"),
+        OcrLine(x=410.0, y=385.0, h=22.0, text="757"),
+        OcrLine(x=130.0, y=578.0, h=22.0, text="RUMBLE"),
+        OcrLine(x=100.0, y=900.0, h=24.0, text="[ESTA] AlexBalastegui"),
     ]
-    res = parse_competitive_menu_ocr_lines(
-        lines,
-        playlist_id=11,
-        expected_mmr=1455,
+    assert parse_scoreboard_ocr_lines(menu_lines, player_name="AlexBalastegui") is None
+
+
+def test_spanish_scoreboard_and_main_menu_early_exit() -> None:
+    """Spanish RL client headers work, and Main Menu/Queue triggers clean early-exit."""
+    es_lines = [
+        OcrLine(x=533.0, y=114.0, h=44.0, text="NARANJA"),
+        OcrLine(x=1086.0, y=144.0, h=17.0, text="PUNTUACIÓN"),
+        OcrLine(x=1224.0, y=144.0, h=17.0, text="GOLES"),
+        OcrLine(x=533.0, y=383.0, h=43.0, text="AZUL"),
+        OcrLine(x=310.0, y=544.0, h=29.0, text="1396 [ESTA] AlexBalastegui"),
+        OcrLine(x=236.0, y=549.0, h=24.0, text="-10"),
+    ]
+    assert is_main_menu_or_searching(es_lines) is False
+    res = parse_scoreboard_ocr_lines(
+        es_lines,
+        player_name="AlexBalastegui",
+        expected_mmr=1427,
         expected_result="L",
     )
     assert res is not None
-    assert res.mmr == 1442
+    assert res.mmr == 1396
+    assert res.delta == -10
+
+    searching_lines = [
+        OcrLine(x=200.0, y=100.0, h=24.0, text="SEARCHING"),
+        OcrLine(x=200.0, y=140.0, h=20.0, text="Searching for Competitive - Doubles in: Europe"),
+        OcrLine(x=200.0, y=180.0, h=20.0, text="@ CANCEL SEARCH"),
+    ]
+    assert is_main_menu_or_searching(searching_lines) is True
+    assert parse_scoreboard_ocr_lines(searching_lines, player_name="AlexBalastegui") is None

@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
@@ -133,7 +134,7 @@ class LaunchLogParser:
             SkillUpdateEvent | LiveScoreEvent | MatchStartedEvent | MatchEndedEvent
         ] = []
 
-        # Auto-discover local player display name on RL boot for MVP / scoreboard OCR.
+        # Auto-discover local player display name on RL boot for Stats API MVP detection.
         for name_pat in LOCAL_PLAYER_NAME_PATTERNS:
             name_match = name_pat.search(cleaned)
             if name_match:
@@ -477,7 +478,16 @@ class LogWatcherWorker(QObject):
 
         # Initial seed pass: emit only the latest known MMR per playlist and player name
         # without replaying historical matches from an already-open game session.
+        # Skip stale MMR seeds when Launch.log hasn't been touched recently (>30s), which
+        # happens right when Rocket League launches before it truncates the previous session's log.
         if self._seed_existing:
+            log_is_fresh = False
+            try:
+                st = self._log_path.stat()
+                log_is_fresh = (time.time() - st.st_mtime) <= 30.0
+            except OSError:
+                log_is_fresh = False
+
             initial_lines = self._tailer.poll_lines()
             latest_by_playlist: dict[int, SkillUpdateEvent] = {}
             for line in initial_lines:
@@ -487,14 +497,20 @@ class LogWatcherWorker(QObject):
             if self._parser.detected_player_name:
                 self._emitted_player_name = self._parser.detected_player_name
                 self.player_name_detected.emit(self._emitted_player_name)
-            for event in latest_by_playlist.values():
+            if log_is_fresh:
+                for event in latest_by_playlist.values():
+                    seeded = replace(event, source="launch_log_seed")
+                    logger.info(
+                        "[LogWatcher] Seed SkillUpdate playlist=%d mmr=%d mu=%s",
+                        seeded.playlist_id,
+                        seeded.mmr,
+                        seeded.mu,
+                    )
+                    self.skill_updated.emit(seeded)
+            elif latest_by_playlist:
                 logger.info(
-                    "[LogWatcher] Seed SkillUpdate playlist=%d mmr=%d mu=%s",
-                    event.playlist_id,
-                    event.mmr,
-                    event.mu,
+                    "[LogWatcher] Omitido seed antiguo de Launch.log (>30s sin cambios); esperando MMR real al buscar partido."
                 )
-                self.skill_updated.emit(event)
 
         while not self._stop_event.is_set():
             new_lines = self._tailer.poll_lines()

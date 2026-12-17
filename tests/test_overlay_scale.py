@@ -1,0 +1,267 @@
+"""Tests for overlay UI scaling, clamping, persistence, and F9 unlock controls."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from src.config import MAX_UI_SCALE, MIN_UI_SCALE, AppConfig, clamp_ui_scale, load_config, save_config
+from src.models import PlaylistSessionStats, SessionSnapshot
+from src.ui.overlay_window import OverlayWindow
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    assert isinstance(app, QApplication)
+    return app
+
+
+def _sample_snapshot() -> SessionSnapshot:
+    pl = PlaylistSessionStats(
+        playlist_id=11,
+        short_name="2v2",
+        display_name="Ranked 2v2",
+        start_mmr=1600,
+        current_mmr=1618,
+        wins=3,
+        losses=1,
+        streak_type="W",
+        streak_count=2,
+        mmr_history=[1600, 1609, 1600, 1609, 1618],
+    )
+    return SessionSnapshot(
+        session_id=1,
+        started_at="2026-12-17T00:00:00Z",
+        last_activity_at="2026-12-17T00:10:00Z",
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=4,
+        playlists={11: pl},
+        matches=[],
+    )
+
+
+def test_clamp_ui_scale_bounds_and_invalid() -> None:
+    assert clamp_ui_scale(1.0) == 1.0
+    assert clamp_ui_scale(0.1) == MIN_UI_SCALE
+    assert clamp_ui_scale(5.0) == MAX_UI_SCALE
+    assert clamp_ui_scale(1.236) == 1.24
+    assert clamp_ui_scale("bad") == 1.0
+    assert clamp_ui_scale(float("nan")) == 1.0
+
+
+def test_config_persists_ui_scale_safely(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(ui_scale=1.35)
+    save_config(cfg, cfg_path)
+
+    loaded = load_config(cfg_path)
+    assert loaded.ui_scale == 1.35
+
+    # Out-of-range value manually edited in config.json is safely clamped on load
+    cfg_path.write_text('{"ui_scale": 9.9}\n', encoding="utf-8")
+    clamped = load_config(cfg_path)
+    assert clamped.ui_scale == MAX_UI_SCALE
+
+
+def test_overlay_scale_grows_shrinks_and_toggles_unlock_controls(qapp: QApplication) -> None:
+    del qapp
+    overlay = OverlayWindow(ui_scale=1.0, locked=True, expanded=True)
+    overlay.update_snapshot(_sample_snapshot())
+
+    # Locked: unlock bar & resize grip must be hidden
+    assert overlay.is_locked is True
+    assert overlay._unlock_bar.isHidden() is True
+    assert overlay._resize_grip.isHidden() is True
+
+    base_size = overlay.sizeHint()
+    base_spark_h = overlay._sparkline.minimumHeight()
+
+    # Unlock (F9): controls & corner resize grip become visible
+    overlay.set_locked(False)
+    assert overlay._unlock_bar.isHidden() is False
+    assert overlay._resize_grip.isHidden() is False
+    assert overlay._scale_reset_btn.text() == "100%"
+
+    emitted: list[float] = []
+    overlay.scale_changed.connect(emitted.append)
+
+    # Scale up via + button
+    overlay._scale_up_btn.click()
+    assert overlay.ui_scale == 1.05
+    assert emitted == [1.05]
+    assert overlay._scale_reset_btn.text() == "105%"
+
+    # Scale up significantly and verify sizeHint & sparkline grow
+    overlay.set_scale(1.5, emit=True)
+    big_size = overlay.sizeHint()
+    assert big_size.width() > base_size.width()
+    assert big_size.height() > base_size.height()
+    assert overlay._sparkline.minimumHeight() > base_spark_h
+    assert overlay._scale_reset_btn.text() == "150%"
+
+    # Scale down below 1.0 and verify sizeHint shrinks cleanly
+    overlay.set_scale(0.75, emit=True)
+    small_size = overlay.sizeHint()
+    assert small_size.width() < big_size.width()
+    assert small_size.height() < big_size.height()
+    assert overlay._sparkline.minimumHeight() < base_spark_h
+    assert overlay._scale_reset_btn.text() == "75%"
+
+    # Reset button restores 100%
+    overlay._scale_reset_btn.click()
+    assert overlay.ui_scale == 1.0
+    assert emitted[-1] == 1.0
+
+    # Clamping at bounds disables -/+ buttons appropriately
+    overlay.set_scale(0.2)
+    assert overlay.ui_scale == MIN_UI_SCALE
+    assert overlay._scale_down_btn.isEnabled() is False
+    assert overlay._scale_up_btn.isEnabled() is True
+
+    overlay.set_scale(4.0)
+    assert overlay.ui_scale == MAX_UI_SCALE
+    assert overlay._scale_up_btn.isEnabled() is False
+    assert overlay._scale_down_btn.isEnabled() is True
+
+    # Lock again -> unlock bar & resize grip hide while keeping chosen scale
+    overlay.set_locked(True)
+    assert overlay._unlock_bar.isHidden() is True
+    assert overlay._resize_grip.isHidden() is True
+    assert overlay.ui_scale == MAX_UI_SCALE
+    overlay.close()
+
+
+def test_overlay_renders_estimated_mmr_for_pending_match(qapp: QApplication) -> None:
+    from datetime import datetime, timezone
+    from src.models import MatchRecord
+
+    del qapp
+    overlay = OverlayWindow(ui_scale=1.0, locked=True, expanded=True)
+    pl = PlaylistSessionStats(
+        playlist_id=11,
+        short_name="2v2",
+        display_name="Ranked 2v2",
+        start_mmr=1400,
+        current_mmr=1400,
+        wins=1,
+        losses=0,
+        streak_type="W",
+        streak_count=1,
+        mmr_history=[1400],
+        pending_matches=1,
+        estimated_mmr=1409,
+        estimated_net_delta=9,
+    )
+    m = MatchRecord(
+        id=1,
+        session_id=1,
+        sequence_number=1,
+        playlist_id=11,
+        result="W",
+        score_for=3,
+        score_against=1,
+        mmr_before=1400,
+        mmr_after=None,
+        mmr_delta=None,
+        status="pending",
+        played_at=datetime.now(timezone.utc),
+        estimated_mmr_delta=9,
+    )
+    snap = SessionSnapshot(
+        session_id=1,
+        started_at=datetime.now(timezone.utc),
+        last_activity_at=datetime.now(timezone.utc),
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=1,
+        playlists={11: pl},
+        matches=[m],
+    )
+    overlay.update_snapshot(snap)
+
+    assert "≈1409" in overlay._pill_label.text()
+    assert "≈+9" in overlay._pill_label.text()
+    assert "≈1409" in overlay._summary_label.text()
+    assert "≈+9" in overlay._matches_list_label.text()
+    overlay.close()
+
+
+def test_f9_and_f10_footer_appears_below_without_widening_overlay(qapp: QApplication) -> None:
+    """Unlocking (F9) or showing F10 restore badge renders BELOW the pill, preserving width."""
+    from datetime import datetime, timezone
+    from PySide6.QtGui import QColor, QPixmap
+    from src.ui.overlay_window import COLOR_NEGATIVE, COLOR_POSITIVE, COLOR_TEXT_SECONDARY, MmrSparklineWidget
+
+    del qapp
+    overlay = OverlayWindow(ui_scale=1.0, locked=True, expanded=False)
+    pl = PlaylistSessionStats(
+        playlist_id=11,
+        short_name="2v2",
+        display_name="Ranked 2v2",
+        start_mmr=1400,
+        current_mmr=1400,
+        wins=0,
+        losses=0,
+        mmr_history=[1400, 1412, 1401, 1401, 1415],
+    )
+    snap_no_restore = SessionSnapshot(
+        session_id=2,
+        started_at=datetime.now(timezone.utc),
+        last_activity_at=datetime.now(timezone.utc),
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=0,
+        playlists={11: pl},
+        matches=[],
+        can_restore_previous=False,
+    )
+    overlay.update_snapshot(snap_no_restore)
+    locked_size = overlay.sizeHint()
+    assert overlay._footer_bar.isHidden() is True
+
+    # Show F10 restore badge -> appears BELOW (taller, NOT wider!)
+    snap_restore = SessionSnapshot(
+        session_id=2,
+        started_at=datetime.now(timezone.utc),
+        last_activity_at=datetime.now(timezone.utc),
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=0,
+        playlists={11: pl},
+        matches=[],
+        can_restore_previous=True,
+    )
+    overlay.update_snapshot(snap_restore)
+    restore_size = overlay.sizeHint()
+    assert overlay._footer_bar.isHidden() is False
+    assert overlay._restore_badge.isHidden() is False
+    assert restore_size.width() == locked_size.width()
+    assert restore_size.height() > locked_size.height()
+
+    # Unlock (F9) -> appears BELOW (still same width, taller!)
+    overlay.set_locked(False)
+    unlocked_size = overlay.sizeHint()
+    assert overlay._footer_bar.isHidden() is False
+    assert overlay._unlock_bar.isHidden() is False
+    assert unlocked_size.width() == locked_size.width()
+    assert unlocked_size.height() > locked_size.height()
+    overlay.close()
+
+    # Verify sparkline per-segment colors: ascending=green, descending=red, flat=slate
+    assert MmrSparklineWidget.segment_color(1400, 1412) == QColor(COLOR_POSITIVE)
+    assert MmrSparklineWidget.segment_color(1412, 1401) == QColor(COLOR_NEGATIVE)
+    assert MmrSparklineWidget.segment_color(1401, 1401) == QColor(COLOR_TEXT_SECONDARY)
+
+    # Smoke-test painting mixed ascending/descending sparkline onto a pixmap
+    spark = MmrSparklineWidget()
+    spark.resize(320, 90)
+    spark.set_data([1400, 1412, 1401, 1390, 1402], 1400, estimated_mmr=1393)
+    pm = QPixmap(spark.size())
+    spark.render(pm)
+    assert not pm.isNull()

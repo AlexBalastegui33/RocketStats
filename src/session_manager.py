@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from src.database import TrackerDatabase
@@ -68,6 +69,7 @@ class SessionManager:
 
         # Per-playlist MMR boundaries: playlist_id -> [start_mmr, current_mmr]
         self._playlist_mmr: dict[int, list[int | None]] = {}
+        self._playlist_start_from_seed: set[int] = set()
         self._matches: list[MatchRecord] = []
 
         # Tracks an MMR change that arrived right before MatchEndedEvent.
@@ -143,6 +145,7 @@ class SessionManager:
         self._playlist_mmr = {
             pid: [bounds[0], bounds[1]] for pid, bounds in stored_playlists.items()
         }
+        self._playlist_start_from_seed = set()
         self._matches = self._db.get_session_matches(self._session_id)
 
     def _open_fresh_session(self, now: datetime, *, carry_over_mmr: bool) -> None:
@@ -161,6 +164,7 @@ class SessionManager:
         self._has_started_first_match = False
         self._matches = []
         self._playlist_mmr = {}
+        self._playlist_start_from_seed = set()
         self._recent_pre_end_skill.clear()
         self._last_live_score = None
 
@@ -350,7 +354,7 @@ class SessionManager:
             self._notify()
 
     def mark_latest_match_mvp(self, playlist_id: int, is_mvp: bool = True) -> bool:
-        """Update MVP status on the latest won match of `playlist_id` (e.g. from scoreboard OCR)."""
+        """Update MVP status on the latest won match of `playlist_id`."""
         if not is_mvp:
             return False
         updated = False
@@ -592,9 +596,8 @@ class SessionManager:
                 )
 
             if bounds is None or bounds[0] is None:
-                # If Scoreboard OCR observed both final MMR and exact match delta (e.g. +15 1456)
-                # on the first match of a playlist (common when playing in a party as non-leader),
-                # reconstruct the true starting MMR (`1441`) automatically!
+                # If a skill source reports both final MMR and exact match delta (e.g. +15 -> 1456)
+                # on the first match of a playlist, reconstruct the true starting MMR automatically.
                 if pending and event.observed_delta is not None and len(pending) == 1:
                     inferred_before = new_mmr - event.observed_delta
                     self._playlist_mmr[pid] = [inferred_before, new_mmr]
@@ -615,7 +618,7 @@ class SessionManager:
                             status="reconciled",
                         )
                     get_logger().info(
-                        "[Session] Reconstruido MMR inicial de pl=%d desde OCR: %d -> %d (%+d)",
+                        "[Session] Reconstruido MMR inicial de pl=%d: %d -> %d (%+d)",
                         pid,
                         inferred_before,
                         new_mmr,
@@ -623,6 +626,10 @@ class SessionManager:
                     )
                 else:
                     self._playlist_mmr[pid] = [new_mmr, new_mmr]
+                    if event.source == "launch_log_seed":
+                        self._playlist_start_from_seed.add(pid)
+                    else:
+                        self._playlist_start_from_seed.discard(pid)
                     self._db.upsert_session_playlist(self._session_id, pid, new_mmr, new_mmr)
                     if pending:
                         last_pending = pending[-1]
@@ -655,7 +662,12 @@ class SessionManager:
                     return self.get_snapshot()
 
                 if baseline is not None:
-                    self._reconcile_pending_matches(pending, baseline, new_mmr)
+                    self._reconcile_pending_matches(
+                        pending,
+                        baseline,
+                        new_mmr,
+                        observed_delta=event.observed_delta,
+                    )
                     get_logger().info(
                         "[Session] Conciliado(s) %d partido(s) en pl=%d: %d -> %d (%+d) fuente=%s",
                         len(pending),
@@ -669,14 +681,41 @@ class SessionManager:
                 self._db.upsert_session_playlist(self._session_id, pid, bounds[0], new_mmr)
             else:
                 prev_mmr = bounds[1]
-                if prev_mmr is not None and new_mmr != prev_mmr:
-                    # Record unconditionally: Rocket League often logs StartMatchmaking
-                    # (with the updated PartyLeaderMMR) 2-5s before StatsAPI fires MatchEnded.
-                    self._recent_pre_end_skill[pid] = (prev_mmr, new_mmr, ts)
-                    bounds[1] = new_mmr
-                    self._db.upsert_session_playlist(self._session_id, pid, bounds[0], new_mmr)
+                has_pl_matches = any(m.playlist_id == pid for m in self._matches)
+                if (
+                    event.observed_delta is not None
+                    and prev_mmr is not None
+                    and new_mmr == prev_mmr
+                ):
+                    self._refine_recent_combined_pair(pid, new_mmr, event.observed_delta)
+                elif prev_mmr is not None and new_mmr != prev_mmr:
+                    if (
+                        pid in self._playlist_start_from_seed
+                        and event.source != "launch_log_seed"
+                        and not has_pl_matches
+                        and not self._in_match
+                    ):
+                        # Replace stale un-rotated Launch.log startup seed (from previous session)
+                        # with the true live starting MMR for this session!
+                        bounds[0] = new_mmr
+                        bounds[1] = new_mmr
+                        self._playlist_start_from_seed.discard(pid)
+                        self._recent_pre_end_skill.pop(pid, None)
+                        self._db.upsert_session_playlist(self._session_id, pid, new_mmr, new_mmr)
+                        get_logger().info(
+                            "[Session] MMR inicial de pl=%d actualizado antes del 1.er partido: %d -> %d",
+                            pid,
+                            prev_mmr,
+                            new_mmr,
+                        )
+                    else:
+                        # Record unconditionally: Rocket League often logs StartMatchmaking
+                        # (with the updated PartyLeaderMMR) 2-5s before StatsAPI fires MatchEnded.
+                        self._recent_pre_end_skill[pid] = (prev_mmr, new_mmr, ts)
+                        bounds[1] = new_mmr
+                        self._db.upsert_session_playlist(self._session_id, pid, bounds[0], new_mmr)
 
-            if self._auto_detect_playlist and pending:
+            if self._auto_detect_playlist and event.source != "launch_log_seed":
                 self._active_playlist_id = pid
 
             self._last_activity_at = ts
@@ -689,11 +728,86 @@ class SessionManager:
         self._notify()
         return self.get_snapshot()
 
+    @staticmethod
+    def _delta_matches_result(result: MatchResult, delta: int) -> bool:
+        if abs(delta) > 65:
+            return False
+        if result == "W":
+            return delta >= 0
+        return delta <= 0
+
+    def _refine_recent_combined_pair(
+        self,
+        playlist_id: int,
+        new_mmr: int,
+        observed_delta: int,
+    ) -> bool:
+        """Split a previously combined 2-match batch (e.g. L+W -> None/-1) using exact scoreboard delta."""
+        pl_matches = [m for m in self._matches if m.playlist_id == playlist_id]
+        if len(pl_matches) < 2:
+            return False
+        prev_m = pl_matches[-2]
+        last_m = pl_matches[-1]
+        if (
+            prev_m.mmr_delta is not None
+            or last_m.mmr_after != new_mmr
+            or last_m.mmr_before is None
+            or last_m.mmr_delta == observed_delta
+        ):
+            return False
+
+        baseline = last_m.mmr_before
+        mid_mmr = new_mmr - observed_delta
+        prev_delta = mid_mmr - baseline
+        if not (
+            self._delta_matches_result(prev_m.result, prev_delta)
+            and self._delta_matches_result(last_m.result, observed_delta)
+        ):
+            return False
+
+        prev_m.mmr_before = baseline
+        prev_m.mmr_after = mid_mmr
+        prev_m.mmr_delta = prev_delta
+        prev_m.status = "reconciled"
+        last_m.mmr_before = mid_mmr
+        last_m.mmr_after = new_mmr
+        last_m.mmr_delta = observed_delta
+        last_m.status = "reconciled"
+        if prev_m.id is not None:
+            self._db.update_match_reconciliation(
+                prev_m.id,
+                mmr_before=baseline,
+                mmr_after=mid_mmr,
+                mmr_delta=prev_delta,
+                status="reconciled",
+            )
+        if last_m.id is not None:
+            self._db.update_match_reconciliation(
+                last_m.id,
+                mmr_before=mid_mmr,
+                mmr_after=new_mmr,
+                mmr_delta=observed_delta,
+                status="reconciled",
+            )
+        get_logger().info(
+            "[Session] Par combinado refinado en pl=%d: #%d (%+d -> %d), #%d (%+d -> %d)",
+            playlist_id,
+            prev_m.sequence_number,
+            prev_delta,
+            mid_mmr,
+            last_m.sequence_number,
+            observed_delta,
+            new_mmr,
+        )
+        return True
+
     def _reconcile_pending_matches(
         self,
         pending: list[MatchRecord],
         baseline: int,
         new_mmr: int,
+        *,
+        observed_delta: int | None = None,
     ) -> None:
         """Reconcile one or more pending matches against the newly observed MMR."""
         total_delta = new_mmr - baseline
@@ -713,6 +827,58 @@ class SessionManager:
                     status="reconciled",
                 )
             return
+
+        # When scoreboard OCR gives the exact delta of the final match (`pending[-1]`),
+        # anchor `pending[-1]` to that exact delta and split the remaining delta across `pending[:-1]`.
+        if (
+            len(pending) >= 2
+            and observed_delta is not None
+            and self._delta_matches_result(pending[-1].result, observed_delta)
+        ):
+            mid_mmr = new_mmr - observed_delta
+            earlier = pending[:-1]
+            earlier_delta = mid_mmr - baseline
+            earlier_same_result = len({m.result for m in earlier}) == 1
+            earlier_dir_ok = (
+                (earlier[0].result == "W" and earlier_delta >= 0)
+                or (earlier[0].result == "L" and earlier_delta <= 0)
+            )
+            if earlier_same_result and earlier_dir_ok and abs(earlier_delta) <= 65 * len(earlier):
+                count = len(earlier)
+                sign = 1 if earlier_delta >= 0 else -1
+                quotient, remainder = divmod(abs(earlier_delta), count)
+                cursor = baseline
+                for idx, match in enumerate(earlier):
+                    piece = sign * (quotient + (1 if idx < remainder else 0))
+                    after = cursor + piece
+                    match.mmr_before = cursor
+                    match.mmr_after = after
+                    match.mmr_delta = piece
+                    match.status = "reconciled"
+                    if match.id is not None:
+                        self._db.update_match_reconciliation(
+                            match.id,
+                            mmr_before=cursor,
+                            mmr_after=after,
+                            mmr_delta=piece,
+                            status="reconciled",
+                        )
+                    cursor = after
+
+                last_m = pending[-1]
+                last_m.mmr_before = mid_mmr
+                last_m.mmr_after = new_mmr
+                last_m.mmr_delta = observed_delta
+                last_m.status = "reconciled"
+                if last_m.id is not None:
+                    self._db.update_match_reconciliation(
+                        last_m.id,
+                        mmr_before=mid_mmr,
+                        mmr_after=new_mmr,
+                        mmr_delta=observed_delta,
+                        status="reconciled",
+                    )
+                return
 
         same_result = len({m.result for m in pending}) == 1
         direction_matches = (
@@ -783,6 +949,29 @@ class SessionManager:
                 break
         return latest, count
 
+    def _estimate_delta_magnitude(self, playlist_id: int) -> int:
+        """Estimate typical per-match MMR magnitude from recent reconciled deltas (default 9)."""
+        pl_mags = [
+            abs(m.mmr_delta)
+            for m in self._matches
+            if m.playlist_id == playlist_id
+            and m.status == "reconciled"
+            and m.mmr_delta is not None
+            and 5 <= abs(m.mmr_delta) <= 25
+        ]
+        if not pl_mags:
+            pl_mags = [
+                abs(m.mmr_delta)
+                for m in self._matches
+                if m.status == "reconciled"
+                and m.mmr_delta is not None
+                and 5 <= abs(m.mmr_delta) <= 25
+            ]
+        if not pl_mags:
+            return 9
+        avg = round(sum(pl_mags) / len(pl_mags))
+        return max(7, min(15, avg))
+
     def get_snapshot(self) -> SessionSnapshot:
         """Build a consistent point-in-time snapshot for the UI."""
         with self._lock:
@@ -791,9 +980,19 @@ class SessionManager:
             playlist_ids.update(m.playlist_id for m in self._matches)
             playlist_ids.add(self._active_playlist_id)
 
+            est_mag_by_pl = {pid: self._estimate_delta_magnitude(pid) for pid in playlist_ids}
+            snapshot_matches: list[MatchRecord] = []
+            for m in self._matches:
+                if m.status == "pending":
+                    mag = est_mag_by_pl.get(m.playlist_id, 9)
+                    est_delta = mag if m.result == "W" else -mag
+                    snapshot_matches.append(replace(m, estimated_mmr_delta=est_delta))
+                else:
+                    snapshot_matches.append(replace(m, estimated_mmr_delta=None))
+
             playlists: dict[int, PlaylistSessionStats] = {}
             for pid in sorted(playlist_ids):
-                pl_matches = [m for m in self._matches if m.playlist_id == pid]
+                pl_matches = [m for m in snapshot_matches if m.playlist_id == pid]
                 bounds = self._playlist_mmr.get(pid)
                 start_mmr = bounds[0] if bounds is not None else None
                 current_mmr = bounds[1] if bounds is not None else None
@@ -801,7 +1000,8 @@ class SessionManager:
                 wins = sum(1 for m in pl_matches if m.result == "W")
                 losses = sum(1 for m in pl_matches if m.result == "L")
                 mvps = sum(1 for m in pl_matches if m.is_mvp)
-                pending_count = sum(1 for m in pl_matches if m.status == "pending")
+                pending_matches_list = [m for m in pl_matches if m.status == "pending"]
+                pending_count = len(pending_matches_list)
                 streak_type, streak_count = self._compute_streak(pl_matches)
 
                 history: list[int] = []
@@ -812,6 +1012,22 @@ class SessionManager:
                         history.append(match.mmr_after)
                 if current_mmr is not None and (not history or history[-1] != current_mmr):
                     history.append(current_mmr)
+
+                estimated_mmr: int | None = None
+                estimated_net_delta: int | None = None
+                if pending_count > 0:
+                    est_pending_sum = sum(
+                        m.estimated_mmr_delta or 0 for m in pending_matches_list
+                    )
+                    if current_mmr is not None:
+                        estimated_mmr = current_mmr + est_pending_sum
+                        estimated_net_delta = (
+                            estimated_mmr - start_mmr
+                            if start_mmr is not None
+                            else est_pending_sum
+                        )
+                    else:
+                        estimated_net_delta = est_pending_sum
 
                 playlists[pid] = PlaylistSessionStats(
                     playlist_id=pid,
@@ -826,6 +1042,8 @@ class SessionManager:
                     streak_count=streak_count,
                     mmr_history=history,
                     pending_matches=pending_count,
+                    estimated_mmr=estimated_mmr,
+                    estimated_net_delta=estimated_net_delta,
                 )
 
             return SessionSnapshot(
@@ -834,9 +1052,9 @@ class SessionManager:
                 last_activity_at=self._last_activity_at,
                 active_playlist_id=self._active_playlist_id,
                 in_match=self._in_match,
-                total_matches=len(self._matches),
+                total_matches=len(snapshot_matches),
                 playlists=playlists,
-                matches=list(self._matches),
+                matches=snapshot_matches,
                 can_restore_previous=self.can_restore_previous,
-                total_mvps=sum(1 for m in self._matches if m.is_mvp),
+                total_mvps=sum(1 for m in snapshot_matches if m.is_mvp),
             )

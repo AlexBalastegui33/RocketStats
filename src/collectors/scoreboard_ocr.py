@@ -1,11 +1,11 @@
-"""EAC-safe post-match scoreboard MMR & MVP reader using Windows native OCR.
+"""Lean EAC-safe post-match scoreboard OCR confirmer (Windows native Windows.Media.Ocr).
 
-Captures ONLY a cropped region of the desktop compositor via Qt (`QScreen.grabWindow`)
-once at the end of a match (~3.5s after MatchEnded) and runs Windows' built-in
-`Windows.Media.Ocr` engine in a hidden background subprocess.
-- Zero memory reading, zero process handles, zero injection (100% EAC-safe).
-- Zero extra pip dependencies.
-- 0% CPU during gameplay (runs only once when a match finishes).
+Design principles:
+- Post-match SCOREBOARD ONLY (never scrapes menus or Competitive playlist cards).
+- Requires BOTH a scoreboard table header (`SCOREBOARD`/`SCORE`/`GOALS`/`ASSISTS`/`SAVES`/`SHOTS`)
+  AND the local player's display name on the same row.
+- Skips capture automatically when Rocket League is not the active foreground window.
+- Zero memory reading, zero process handles, zero extra pip dependencies, ~0% CPU during gameplay.
 """
 
 from __future__ import annotations
@@ -19,18 +19,77 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from ctypes import wintypes
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QImage
 
-from src.diagnostics import get_logger
+from src.diagnostics import get_active_log_path, get_logger
 from src.models import MatchResult
 from src.system.game_watcher import is_rocket_league_title
 
-_SCOREBOARD_HEADERS = ("SCOREBOARD", "SCORE", "GOALS", "ASSISTS", "SAVES", "SHOTS")
+_SCOREBOARD_HEADERS = (
+    "SCOREBOARD",
+    "SCORE",
+    "GOALS",
+    "ASSISTS",
+    "SAVES",
+    "SHOTS",
+    # Spanish / French / German / Portuguese localized clients
+    "MARCADOR",
+    "PUNTUACIÓN",
+    "PUNTUACION",
+    "PUNTOS",
+    "GOLES",
+    "ASISTENCIAS",
+    "PARADAS",
+    "TIROS",
+    "BUTS",
+    "ARRÊTS",
+    "ARRETS",
+    "TORE",
+    "SCHÜSSE",
+    "GOLS",
+    "DEFESAS",
+)
+_SCORE_COL_HEADERS = (
+    "SCORE",
+    "PUNTUACIÓN",
+    "PUNTUACION",
+    "PUNTOS",
+    "PUNKTE",
+    "PONTUAÇÃO",
+    "PONTUACAO",
+)
+_TEAM_PAIR_HEADERS = (
+    ("ORANGE", "BLUE"),
+    ("NARANJA", "AZUL"),
+)
+_MENU_EARLY_EXIT_MARKERS = (
+    "SEARCHING",
+    "CANCEL SEARCH",
+    "UPDATING PING",
+    "PLAY OFFLINE",
+    "PRIVATE MATCH",
+    "TOURNAMENTS",
+    "ESTIMATED QUEUE",
+    "BUSCANDO",
+    "CANCELAR BÚSQUEDA",
+    "CANCELAR BUSQUEDA",
+    "PARTIDA PRIVADA",
+    "TORNEOS",
+)
+
+# Tight post-match scoreboard band (21%..87% width, 14%..74% height):
+# excludes chat & left post-match menu while keeping generous margin around delta/MMR/stats.
+_CROP_X = 0.21
+_CROP_Y = 0.14
+_CROP_W = 0.66
+_CROP_H = 0.60
 
 # Matches "+15 1456.i.", "-16 1429 .i-", "−15 1441", "1456", "+9 1624", etc.
 _MMR_WITH_DELTA_RE = re.compile(r"(?P<delta>[+\-\u2212\u2013\u2014]\s*\d{1,2})\s+(?P<mmr>\d{3,4})\b")
@@ -38,14 +97,6 @@ _STANDALONE_DELTA_RE = re.compile(r"^\s*(?P<delta>[+\-\u2212\u2013\u2014]\s*\d{1
 _MMR_ONLY_RE = re.compile(r"\b(?P<mmr>\d{3,4})\b")
 _SCORE_VAL_RE = re.compile(r"^(?P<badge>[^0-9A-Za-z\s]{1,3}\s*)?(?P<score>\d{2,4})$")
 _INLINE_MVP_SCORE_RE = re.compile(r"(?P<badge>[@*©®★☆◉●○])\s*(?P<score>\d{2,4})\b")
-
-# Competitive playlist selection screen card labels (for Main Menu MMR sync after early leave)
-_COMPETITIVE_MENU_MARKERS = ("DIVISION", "GRAND", "CHAMPION", "DIAMOND", "PLATINUM", "UNRANKED", "REWARD", "EWARD")
-_PLAYLIST_MENU_KEYWORDS: dict[int, tuple[str, ...]] = {
-    10: ("1V1", "DUEL", "SOLO DUEL"),
-    11: ("2V2", "DOUBLES", "UBLES"),
-    13: ("3V3", "STANDARD", "NDARD"),
-}
 
 _POWERSHELL_OCR_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
@@ -107,54 +158,84 @@ class OcrLine:
 
 @dataclass(frozen=True)
 class ScoreboardOcrResult:
-    """Validated post-match MMR & MVP reading extracted from the scoreboard."""
+    """Validated post-match MMR, delta, and optional MVP flag extracted from scoreboard."""
 
-    mmr: int | None = None
+    mmr: int | None
     delta: int | None = None
     is_mvp: bool | None = None
 
 
-def _normalize_alnum(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+def _normalize_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
 def _find_player_line(lines: list[OcrLine], player_name: str) -> OcrLine | None:
-    target = _normalize_alnum(player_name)
+    target = _normalize_name(player_name)
     if len(target) < 3:
         return None
-
-    # Prefer lines in the upper scoreboard region (exclude bottom-left party bar if full image).
     matches: list[OcrLine] = []
-    for line in lines:
-        norm = _normalize_alnum(line.text)
+    for ln in lines:
+        norm = _normalize_name(ln.text)
         if not norm:
             continue
-        if target in norm or (len(target) >= 6 and target[:-2] in norm):
-            matches.append(line)
-
+        if target in norm or (len(norm) >= 6 and norm in target):
+            matches.append(ln)
     if not matches:
         return None
-    # The scoreboard player row is always higher on screen than the bottom-left party widget.
-    matches.sort(key=lambda ln: ln.y)
-    return matches[0]
+    return min(matches, key=lambda ln: ln.x)
 
 
-def _split_player_line(text: str, player_name: str) -> tuple[str, str]:
+def _split_player_line(line_text: str, player_name: str) -> tuple[str, str]:
     """Split a merged OCR line like '+12 1428 [ESTA] AlexBalastegui @ 937' into (prefix, suffix)."""
-    lowered = text.lower()
-    target = player_name.strip().lower()
-    idx = lowered.find(target)
-    if idx == -1 and len(target) >= 6:
-        idx = lowered.find(target[:-2])
-    if idx == -1:
-        return "", ""
-    # Exclude clan tag right before the player's name (e.g. "[ESTA] ") from prefix.
-    prefix_raw = text[:idx].rstrip()
-    clan_match = re.search(r"\[[^\]]{1,6}\]\s*$", prefix_raw)
-    if clan_match:
-        prefix_raw = prefix_raw[: clan_match.start()].rstrip()
-    suffix_raw = text[idx + len(target) :].strip()
-    return prefix_raw, suffix_raw
+    m = re.search(re.escape(player_name.strip()), line_text, re.IGNORECASE)
+    if m:
+        return line_text[: m.start()], line_text[m.end() :]
+    clean_target = _normalize_name(player_name)
+    if len(clean_target) >= 4:
+        m2 = re.search(re.escape(clean_target[:6]), line_text, re.IGNORECASE)
+        if m2:
+            return line_text[: m2.start()], line_text[m2.end() :]
+    return "", ""
+
+
+def _normalize_delta_text(raw: str) -> int:
+    cleaned = (
+        raw.replace(" ", "")
+        .replace("\u2212", "-")
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+    return int(cleaned)
+
+
+def _is_plausible_mmr(
+    mmr: int,
+    delta: int | None,
+    expected_mmr: int | None,
+    expected_result: MatchResult | None,
+) -> bool:
+    if not (100 <= mmr <= 3000):
+        return False
+    if delta is not None:
+        if abs(delta) > 65:
+            return False
+        if expected_result == "W" and delta < 0:
+            return False
+        if expected_result == "L" and delta > 0:
+            return False
+    if expected_mmr is not None:
+        # When an explicit signed delta (`+11 1449`) was read directly off the scoreboard,
+        # prior un-reconciled instant-leave matches can make final MMR lower than `expected_mmr`
+        # even on a Win (e.g. previous -12 Loss + current +11 Win -> 1449 < 1450).
+        max_drift = 140 if delta is not None else 85
+        if abs(mmr - expected_mmr) > max_drift:
+            return False
+        if delta is None:
+            if expected_result == "W" and mmr < expected_mmr:
+                return False
+            if expected_result == "L" and mmr > expected_mmr:
+                return False
+    return True
 
 
 def _extract_mmr_from_text(
@@ -163,17 +244,13 @@ def _extract_mmr_from_text(
     expected_mmr: int | None,
     expected_result: MatchResult | None,
 ) -> tuple[int | None, int | None]:
-    """Try extracting (mmr, optional_delta) from a single OCR text snippet."""
+    """Try extracting (mmr, optional_delta) from a single scoreboard OCR snippet."""
+    if not text.strip():
+        return None, None
+
     m_full = _MMR_WITH_DELTA_RE.search(text)
     if m_full:
-        raw_delta = (
-            m_full.group("delta")
-            .replace(" ", "")
-            .replace("\u2212", "-")
-            .replace("\u2013", "-")
-            .replace("\u2014", "-")
-        )
-        cand_delta = int(raw_delta)
+        cand_delta = _normalize_delta_text(m_full.group("delta"))
         cand_mmr = int(m_full.group("mmr"))
         if _is_plausible_mmr(cand_mmr, cand_delta, expected_mmr, expected_result):
             return cand_mmr, cand_delta
@@ -186,6 +263,22 @@ def _extract_mmr_from_text(
     return None, None
 
 
+def _has_scoreboard_context(upper_blob: str) -> bool:
+    if any(h in upper_blob for h in _SCOREBOARD_HEADERS):
+        return True
+    return any(a in upper_blob and b in upper_blob for a, b in _TEAM_PAIR_HEADERS)
+
+
+def is_main_menu_or_searching(lines: list[OcrLine]) -> bool:
+    """Return True if OCR clearly shows the Main Menu or matchmaking queue (not a scoreboard)."""
+    if not lines:
+        return False
+    upper_blob = " ".join(ln.text.upper() for ln in lines)
+    if _has_scoreboard_context(upper_blob):
+        return False
+    return any(marker in upper_blob for marker in _MENU_EARLY_EXIT_MARKERS)
+
+
 def parse_scoreboard_ocr_lines(
     lines: list[OcrLine],
     *,
@@ -193,13 +286,12 @@ def parse_scoreboard_ocr_lines(
     expected_mmr: int | None = None,
     expected_result: MatchResult | None = None,
 ) -> ScoreboardOcrResult | None:
-    """Extract validated (mmr, delta, is_mvp) for `player_name` from OCR lines."""
+    """Extract validated (mmr, delta, is_mvp) for `player_name` strictly from a scoreboard."""
     if not lines or not player_name.strip():
         return None
 
     upper_blob = " ".join(ln.text.upper() for ln in lines)
-    header_hits = sum(1 for h in _SCOREBOARD_HEADERS if h in upper_blob)
-    if header_hits < 1:
+    if not _has_scoreboard_context(upper_blob):
         return None
 
     player_line = _find_player_line(lines, player_name)
@@ -209,8 +301,7 @@ def parse_scoreboard_ocr_lines(
     row_tol = max(28.0, player_line.h * 1.6)
     row_lines = [ln for ln in lines if abs(ln.y - player_line.y) <= row_tol]
 
-    # 1) First check inline prefix inside `player_line.text` itself!
-    #    Windows OCR frequently merges `+12 1428 [ESTA] AlexBalastegui @ 937` into one line.
+    # 1) Check inline prefix inside `player_line.text` (merged row like '+12 1428 [ESTA] Name @ 937').
     inline_prefix, inline_suffix = _split_player_line(player_line.text, player_name)
     mmr_val, delta_val = _extract_mmr_from_text(
         inline_prefix,
@@ -218,7 +309,7 @@ def parse_scoreboard_ocr_lines(
         expected_result=expected_result,
     )
 
-    # 2) Fallback: look in separate OCR lines to the LEFT of the player name on the same row.
+    # 2) Fallback: separate OCR boxes to the LEFT of the player name on the same row.
     left_lines = sorted(
         (ln for ln in row_lines if ln.x < player_line.x - 10.0),
         key=lambda ln: ln.x,
@@ -235,29 +326,23 @@ def parse_scoreboard_ocr_lines(
                 mmr_val, delta_val = cand_mmr, cand_delta
                 break
     elif delta_val is None:
-        # Sometimes OCR puts `+ 12` in a separate box to the left of `1428 [ESTA] Name`.
         for ln in left_lines:
             md = _STANDALONE_DELTA_RE.match(ln.text)
             if md:
-                raw_d = (
-                    md.group("delta")
-                    .replace(" ", "")
-                    .replace("\u2212", "-")
-                    .replace("\u2013", "-")
-                    .replace("\u2014", "-")
-                )
-                cand_d = int(raw_d)
+                cand_d = _normalize_delta_text(md.group("delta"))
                 if _is_plausible_mmr(mmr_val, cand_d, expected_mmr, expected_result):
                     delta_val = cand_d
                     break
 
-    # 3) Check MVP in the inline suffix (`@ 937`) or separate SCORE column to the right.
+    # 3) Confirm MVP on a won match from inline badge or SCORE column.
     is_mvp: bool | None = None
     if expected_result == "W":
         if inline_suffix and _INLINE_MVP_SCORE_RE.search(inline_suffix):
             is_mvp = True
         else:
-            score_headers = [ln for ln in lines if ln.text.strip().upper() == "SCORE"]
+            score_headers = [
+                ln for ln in lines if ln.text.strip().upper() in _SCORE_COL_HEADERS
+            ]
             score_x = score_headers[0].x if score_headers else None
             right_score_lines = [
                 ln
@@ -295,128 +380,56 @@ def parse_scoreboard_ocr_lines(
     return ScoreboardOcrResult(mmr=mmr_val, delta=delta_val, is_mvp=is_mvp)
 
 
-def parse_competitive_menu_ocr_lines(
-    lines: list[OcrLine],
-    *,
-    playlist_id: int,
-    expected_mmr: int | None = None,
-    expected_result: MatchResult | None = None,
-) -> ScoreboardOcrResult | None:
-    """Read live playlist MMR from Rocket League's Play -> Competitive card screen.
-
-    Example OCR lines from the 2v2 Competitive card:
-      'DOUBLES' / '2v2', 'GRAND CHAMPION I', 'DIVISION I', '1428 .i-'
-    """
-    keywords = _PLAYLIST_MENU_KEYWORDS.get(playlist_id)
-    if not lines or not keywords:
-        return None
-
-    upper_blob = " ".join(ln.text.upper() for ln in lines)
-    if not any(marker in upper_blob for marker in _COMPETITIVE_MENU_MARKERS):
-        return None
-
-    anchor_lines = [
-        ln for ln in lines if any(kw in ln.text.upper() for kw in keywords)
-    ]
-    if not anchor_lines:
-        return None
-
-    # Find the closest plausible MMR line vertically/horizontally inside the same playlist card.
-    best_cand: tuple[float, int] | None = None
-    for anchor in anchor_lines:
-        for ln in lines:
-            # Skip lines like "3/10 WINS" or reward counters.
-            if "/" in ln.text or "WIN" in ln.text.upper():
-                continue
-            dx = abs(ln.x - anchor.x)
-            dy = abs(ln.y - anchor.y)
-            if dx > 280.0 or dy > 320.0:
-                continue
-            for m in _MMR_ONLY_RE.finditer(ln.text):
-                cand = int(m.group("mmr"))
-                if _is_plausible_mmr(cand, None, expected_mmr, expected_result):
-                    dist = dx + dy
-                    if best_cand is None or dist < best_cand[0]:
-                        best_cand = (dist, cand)
-
-    if best_cand is None:
-        return None
-    return ScoreboardOcrResult(mmr=best_cand[1], delta=None, is_mvp=None)
-
-
-def _is_plausible_mmr(
-    mmr: int,
-    delta: int | None,
-    expected_mmr: int | None,
-    expected_result: MatchResult | None,
-) -> bool:
-    if not (100 <= mmr <= 3000):
-        return False
-    if delta is not None:
-        if abs(delta) > 65:
-            return False
-        if expected_result == "W" and delta < 0:
-            return False
-        if expected_result == "L" and delta > 0:
-            return False
-    if expected_mmr is not None:
-        if abs(mmr - expected_mmr) > 85:
-            return False
-        if expected_result == "W" and mmr < expected_mmr:
-            return False
-        if expected_result == "L" and mmr > expected_mmr:
-            return False
-    return True
-
-
 def run_windows_ocr_on_file(image_path: Path) -> list[OcrLine]:
     """Run built-in Windows.Media.Ocr on an image file without any console window."""
     if sys.platform != "win32" or not image_path.exists():
         return []
 
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    cmd = [
-        "powershell.exe",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        _POWERSHELL_OCR_SCRIPT,
-    ]
-    env = dict(os.environ)
+    env = os.environ.copy()
     env["ROCKETSTATS_OCR_IMG"] = str(image_path)
     try:
         proc = subprocess.run(
-            cmd,
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                _POWERSHELL_OCR_SCRIPT,
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=8.0,
+            timeout=10,
             creationflags=creation_flags,
             env=env,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError) as exc:
+        get_logger().warning("[ScoreboardOCR] Error ejecutando Windows OCR: %s", exc)
         return []
 
-    raw_out = proc.stdout.strip()
-    if proc.returncode != 0 or not raw_out:
+    raw = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw:
+        if proc.stderr:
+            get_logger().warning(
+                "[ScoreboardOCR] PowerShell OCR rc=%s stderr=%s",
+                proc.returncode,
+                proc.stderr.strip()[:240],
+            )
         return []
 
     try:
-        parsed = json.loads(raw_out)
+        parsed = json.loads(raw)
     except json.JSONDecodeError:
         return []
 
-    if isinstance(parsed, dict):
-        parsed = [parsed]
-    if not isinstance(parsed, list):
-        return []
-
+    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
     lines: list[OcrLine] = []
-    for item in parsed:
+    for item in items:
         if not isinstance(item, dict):
             continue
         text = str(item.get("text", "")).strip()
@@ -436,51 +449,136 @@ def run_windows_ocr_on_file(image_path: Path) -> list[OcrLine]:
     return lines
 
 
-def _find_rocket_league_rect() -> tuple[int, int, int, int] | None:
-    """Return (x, y, width, height) of Rocket League's window on Windows (read-only)."""
+def format_ocr_debug_report(
+    lines: list[OcrLine],
+    result: ScoreboardOcrResult | None,
+    *,
+    reason: str,
+    playlist_id: int,
+    player_name: str,
+    expected_mmr: int | None,
+    expected_result: MatchResult | None,
+    elapsed_ms: float,
+) -> str:
+    """Format a human-readable snapshot of the raw Windows OCR output and parsed result."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    header = [
+        f"=== RocketStats Last Scoreboard OCR ({now_str}) ===",
+        (
+            f"reason={reason}  playlist={playlist_id}  player={player_name!r}  "
+            f"expected_mmr={expected_mmr}  expected_result={expected_result}  "
+            f"elapsed={elapsed_ms:.0f}ms  lines={len(lines)}"
+        ),
+        (
+            f"RESULT: mmr={result.mmr}  delta={result.delta}  is_mvp={result.is_mvp}"
+            if result is not None
+            else "RESULT: None (sin marcador post-partido válido)"
+        ),
+        "--- RAW OCR LINES (ordenadas por Y, X) ---",
+    ]
+    sorted_lines = sorted(lines, key=lambda ln: (ln.y, ln.x))
+    body = [
+        f"  ({ln.x:6.1f}, {ln.y:6.1f}, h={ln.h:4.1f}) | {ln.text}"
+        for ln in sorted_lines
+    ]
+    if not body:
+        body = ["  (sin texto reconocido)"]
+    return "\n".join(header + body) + "\n"
+
+
+def _write_last_ocr_report(report: str) -> None:
+    try:
+        out_path = get_active_log_path().parent / "last_ocr_output.txt"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def test_ocr_on_image(
+    image_path: Path,
+    *,
+    player_name: str,
+    expected_mmr: int | None = None,
+    expected_result: MatchResult | None = None,
+    apply_scoreboard_crop: bool = True,
+) -> tuple[list[OcrLine], ScoreboardOcrResult | None, float]:
+    """Run the exact production crop + Windows.Media.Ocr pipeline on any PNG/JPG screenshot."""
+    src_path = Path(image_path)
+    tmp_crop: Path | None = None
+    target_path = src_path
+
+    try:
+        if apply_scoreboard_crop:
+            img = QImage(str(src_path))
+            if not img.isNull() and img.width() >= 640 and img.height() >= 360:
+                crop_x = int(img.width() * _CROP_X)
+                crop_y = int(img.height() * _CROP_Y)
+                crop_w = int(img.width() * _CROP_W)
+                crop_h = int(img.height() * _CROP_H)
+                cropped = img.copy(crop_x, crop_y, crop_w, crop_h)
+                fd, tmp_name = tempfile.mkstemp(prefix="rocketstats_test_ocr_", suffix=".png")
+                os.close(fd)
+                tmp_crop = Path(tmp_name)
+                if cropped.save(str(tmp_crop), "PNG"):
+                    target_path = tmp_crop
+
+        t0 = time.perf_counter()
+        lines = run_windows_ocr_on_file(target_path)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        result = parse_scoreboard_ocr_lines(
+            lines,
+            player_name=player_name,
+            expected_mmr=expected_mmr,
+            expected_result=expected_result,
+        )
+        return lines, result, elapsed_ms
+    finally:
+        if tmp_crop is not None:
+            try:
+                tmp_crop.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _find_foreground_rocket_league_rect() -> tuple[int, int, int, int] | None:
+    """Return Rocket League's window rect ONLY if RL is currently the foreground window."""
     if sys.platform != "win32":
         return None
-
     user32 = ctypes.windll.user32
-    found_hwnd: int | None = None
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return None
 
-    hwnd = user32.FindWindowW("LaunchUnrealUWindowsClient", None)
-    if hwnd:
-        length = user32.GetWindowTextLengthW(ctypes.c_void_p(hwnd))
-        if length > 0:
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(ctypes.c_void_p(hwnd), buf, length + 1)
-            if is_rocket_league_title(buf.value):
-                found_hwnd = int(hwnd)
-
-    if found_hwnd is None:
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0 or length > 256:
+        return None
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    if not is_rocket_league_title(buf.value):
         return None
 
     rect = wintypes.RECT()
-    if not user32.GetWindowRect(ctypes.c_void_p(found_hwnd), ctypes.byref(rect)):
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return None
     w = rect.right - rect.left
     h = rect.bottom - rect.top
-    if w < 400 or h < 300:
+    if w < 640 or h < 360:
         return None
-    return rect.left, rect.top, w, h
+    return (int(rect.left), int(rect.top), int(w), int(h))
 
 
 class ScoreboardOcrWorker(QObject):
-    """Captures scoreboard crops on the GUI thread (3ms) and OCRs them sequentially.
-
-    Uses a bounded queue processed by an on-demand daemon thread so back-to-back
-    captures (e.g. +5.5s and +8.8s) are NEVER dropped while an earlier OCR pass
-    is still running, while keeping 0 idle threads during gameplay or sleep.
-    """
+    """Lightweight post-match scoreboard OCR confirmer (0% CPU during gameplay)."""
 
     ocr_completed = Signal(int, object)  # (playlist_id, ScoreboardOcrResult)
+    menu_detected = Signal()  # Emitted when player already left scoreboard to Main Menu/Queue
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._queue: queue.Queue[
             tuple[Path, int, str, int | None, MatchResult | None, str]
-        ] = queue.Queue(maxsize=4)
+        ] = queue.Queue(maxsize=2)
         self._worker_lock = threading.Lock()
         self._worker_running = False
 
@@ -491,16 +589,19 @@ class ScoreboardOcrWorker(QObject):
         player_name: str,
         expected_mmr: int | None,
         expected_result: MatchResult | None,
-        reason: str = "timer",
+        reason: str = "post_match",
     ) -> bool:
-        """Grab the scoreboard region immediately (GUI thread) and queue OCR in background."""
+        """Capture ONLY Rocket League's scoreboard band when RL is in foreground."""
         logger = get_logger()
         if sys.platform != "win32" or not player_name.strip():
             return False
 
         temp_path = self._capture_scoreboard_crop()
         if temp_path is None:
-            logger.info("[ScoreboardOCR] Captura vacía (reason=%s pl=%d)", reason, playlist_id)
+            logger.info(
+                "[ScoreboardOCR] Omitido (RL no está en primer plano o captura vacía, reason=%s)",
+                reason,
+            )
             return False
 
         try:
@@ -509,11 +610,10 @@ class ScoreboardOcrWorker(QObject):
             )
         except queue.Full:
             temp_path.unlink(missing_ok=True)
-            logger.info("[ScoreboardOCR] Cola llena, captura descartada (reason=%s)", reason)
             return False
 
         logger.info(
-            "[ScoreboardOCR] Captura encolada (reason=%s pl=%d expected_mmr=%s result=%s)",
+            "[ScoreboardOCR] Marcador encolado (reason=%s pl=%d expected_mmr=%s result=%s)",
             reason,
             playlist_id,
             expected_mmr,
@@ -527,48 +627,42 @@ class ScoreboardOcrWorker(QObject):
             if self._worker_running:
                 return
             self._worker_running = True
-            thread = threading.Thread(target=self._drain_queue, daemon=True)
-            thread.start()
+            threading.Thread(target=self._drain_queue, daemon=True).start()
 
     def _capture_scoreboard_crop(self) -> Path | None:
-        rect = _find_rocket_league_rect()
+        rect = _find_foreground_rocket_league_rect()
+        if rect is None:
+            return None
         screens = QGuiApplication.screens()
         if not screens:
             return None
 
         target_screen = QGuiApplication.primaryScreen()
-        if rect is not None:
-            rx, ry, rw, rh = rect
-            dpr = max(1.0, float(target_screen.devicePixelRatio()))
-            cx, cy = int((rx + rw // 2) / dpr), int((ry + rh // 2) / dpr)
-            for scr in screens:
-                sdpr = max(1.0, float(scr.devicePixelRatio()))
-                if scr.geometry().contains(int((rx + rw // 2) / sdpr), int((ry + rh // 2) / sdpr)):
-                    target_screen = scr
-                    dpr = sdpr
-                    break
-            geo = target_screen.geometry()
-            lx = rx / dpr
-            ly = ry / dpr
-            lw = rw / dpr
-            lh = rh / dpr
-            # Wide scoreboard band (16%..84% width, 14%..74% height) covering 1v1/2v2/3v3 top & bottom teams.
-            crop_x = int((lx - geo.x()) + lw * 0.16)
-            crop_y = int((ly - geo.y()) + lh * 0.14)
-            crop_w = int(lw * 0.68)
-            crop_h = int(lh * 0.60)
-        else:
-            geo = target_screen.geometry()
-            crop_x = int(geo.width() * 0.16)
-            crop_y = int(geo.height() * 0.14)
-            crop_w = int(geo.width() * 0.68)
-            crop_h = int(geo.height() * 0.60)
+        rx, ry, rw, rh = rect
+        dpr = max(1.0, float(target_screen.devicePixelRatio()))
+        for scr in screens:
+            sdpr = max(1.0, float(scr.devicePixelRatio()))
+            if scr.geometry().contains(int((rx + rw // 2) / sdpr), int((ry + rh // 2) / sdpr)):
+                target_screen = scr
+                dpr = sdpr
+                break
+
+        geo = target_screen.geometry()
+        lx = rx / dpr
+        ly = ry / dpr
+        lw = rw / dpr
+        lh = rh / dpr
+        # Tight post-match scoreboard band (21%..87% width, 14%..74% height).
+        crop_x = int((lx - geo.x()) + lw * _CROP_X)
+        crop_y = int((ly - geo.y()) + lh * _CROP_Y)
+        crop_w = int(lw * _CROP_W)
+        crop_h = int(lh * _CROP_H)
 
         pixmap = target_screen.grabWindow(0, crop_x, crop_y, crop_w, crop_h)
         if pixmap.isNull():
             return None
 
-        fd, tmp_name = tempfile.mkstemp(prefix="rocketstats_ocr_", suffix=".png")
+        fd, tmp_name = tempfile.mkstemp(prefix="rocketstats_sb_", suffix=".png")
         os.close(fd)
         tmp_path = Path(tmp_name)
         if not pixmap.save(str(tmp_path), "PNG"):
@@ -596,44 +690,59 @@ class ScoreboardOcrWorker(QObject):
                 continue
 
             try:
+                t0 = time.perf_counter()
                 lines = run_windows_ocr_on_file(image_path)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 result = parse_scoreboard_ocr_lines(
                     lines,
                     player_name=player_name,
                     expected_mmr=expected_mmr,
                     expected_result=expected_result,
                 )
-                source_kind = "scoreboard"
-                if result is None:
-                    result = parse_competitive_menu_ocr_lines(
+                _write_last_ocr_report(
+                    format_ocr_debug_report(
                         lines,
+                        result,
+                        reason=reason,
                         playlist_id=playlist_id,
+                        player_name=player_name,
                         expected_mmr=expected_mmr,
                         expected_result=expected_result,
+                        elapsed_ms=elapsed_ms,
                     )
-                    source_kind = "competitive_menu"
-
+                )
                 if result is not None:
                     logger.info(
-                        "[ScoreboardOCR] OK (%s, reason=%s pl=%d lines=%d) -> mmr=%s delta=%s mvp=%s",
-                        source_kind,
+                        "[ScoreboardOCR] Confirmado (reason=%s pl=%d %.0fms) -> mmr=%s delta=%s mvp=%s",
                         reason,
                         playlist_id,
-                        len(lines),
+                        elapsed_ms,
                         result.mmr,
                         result.delta,
                         result.is_mvp,
                     )
                     self.ocr_completed.emit(playlist_id, result)
                 else:
-                    sample = [ln.text for ln in lines[:12]]
-                    logger.info(
-                        "[ScoreboardOCR] Sin lectura válida (reason=%s pl=%d lines=%d sample=%s)",
-                        reason,
-                        playlist_id,
-                        len(lines),
-                        sample,
-                    )
+                    sample = [ln.text for ln in lines[:10]]
+                    if is_main_menu_or_searching(lines):
+                        logger.info(
+                            "[ScoreboardOCR] Menú/Cola detectado (reason=%s pl=%d %.0fms) -> cancelando reintentos",
+                            reason,
+                            playlist_id,
+                            elapsed_ms,
+                        )
+                        self.menu_detected.emit()
+                    else:
+                        logger.info(
+                            "[ScoreboardOCR] Sin marcador post-partido (reason=%s pl=%d %.0fms lines=%d sample=%s)",
+                            reason,
+                            playlist_id,
+                            elapsed_ms,
+                            len(lines),
+                            sample,
+                        )
             finally:
-                image_path.unlink(missing_ok=True)
-                self._queue.task_done()
+                try:
+                    image_path.unlink(missing_ok=True)
+                except OSError:
+                    pass

@@ -1,4 +1,4 @@
-# RocketStats (`v0.1`) — Rocket League Session Tracker Overlay (EAC-Safe)
+# RocketStats (`v0.2`) — Rocket League Session Tracker Overlay (EAC-Safe)
 
 Overlay minimalista, ultraligero, **100 % portátil** y **100 % compatible con Easy Anti-Cheat (EAC)** para hacer seguimiento en tiempo real de tu MMR, racha, historial de partidos y MVPs en sesiones competitivas de Rocket League en Windows.
 
@@ -10,7 +10,7 @@ No necesitas instalar Python ni usar la terminal. Todos los archivos del program
 
 ### 1. Descarga el instalador
 Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
-- **[Descargar RocketStatsInstaller.exe (v0.1)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
+- **[Descargar RocketStatsInstaller.exe (v0.2)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
 
 ### 2. Instala en una carpeta portátil
 1. Ejecuta **`RocketStatsInstaller.exe`**.
@@ -25,7 +25,7 @@ Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
 > ├── RocketStats.exe      ← Ejecutable principal (sin consola)
 > ├── src/                 ← Código Python editable
 > ├── _internal/           ← Runtime embebido (Python + PySide6)
-> ├── version.json         ← Versión instalada (v0.1)
+> ├── version.json         ← Versión instalada (v0.2)
 > ├── config.json          ← Se crea en el 1.er arranque (tu configuración)
 > ├── data/tracker.db      ← Se crea en el 1.er arranque (tu base de datos de MMR)
 > └── logs/rocketstats.log ← Se crea en el 1.er arranque (logs de diagnóstico)
@@ -63,21 +63,21 @@ Esto habilita el *flip model* moderno de DXGI en Windows 11, logrando una latenc
 - **Sin BakkesMod, sin hooks de DirectX y sin hooks de teclado de bajo nivel** (`SetWindowsHookEx` / librería `keyboard`).
 - Ventana externa independiente de Windows siempre encima, transparente y *click-through* (`Qt.WindowTransparentForInput` + `WS_EX_TRANSPARENT`).
 - Atajos globales mediante la API nativa de Windows **`RegisterHotKey`** (`ctypes` + `QAbstractNativeEventFilter`), sin requerir permisos de administrador.
-- Fuentes de datos pasivas y oficiales: lectura incremental de `Launch.log`, cliente TCP local de la Stats API oficial (`TAStatsAPI.ini` en `127.0.0.1:49123`) y lectura OCR nativa de Windows (`Windows.Media.Ocr`) en pantalla post-partido / menú competitivo.
+- Fuentes de datos pasivas y oficiales: lectura incremental de `Launch.log`, cliente TCP local de la Stats API oficial (`TAStatsAPI.ini` en `127.0.0.1:49123`) y confirmación opcional ligera por OCR nativo de Windows (`Windows.Media.Ocr`) **únicamente en el marcador post-partido** (nunca en menús).
 
 ---
 
-## Características (`v0.1`)
+## Características (`v0.2`)
 
 - **Seguimiento independiente por playlist:** Ranked 2v2 (`11`), Ranked 3v3 (`13`) y Ranked 1v1 (`10`), conservando MMR inicial, MMR actual, delta neto, W/L, % de victoria, **partidos con MVP (`★`)** y racha activa por separado sin mezclar playlists.
-- **Sincronización inmediata de MMR y control de *Instant Leave* / Forfeit:** Lee el MMR al terminar el partido mediante OCR nativo de Windows en el marcador final y en el menú competitivo, además de conciliar automáticamente el MMR de `Launch.log` si sales rápido (*instant leave* / forfeit) sin registrar falsos `+0`.
+- **MMR estimado al instante (`≈`) + confirmación exacta:** Al acabar cada partido muestra al momento el MMR estimado (`≈+9` / `≈-9`) y lo sustituye automáticamente por el MMR exacto en cuanto llega la confirmación del marcador post-partido (OCR ligero opcional) o de `Launch.log` al volver a buscar cola (incluso tras *Instant Leave* / Forfeit, sin falsos `+0`).
 - **Detección automática de usuario:** Identifica tu nombre visible de Rocket League al iniciar el juego sin configuración manual.
 - **Modo residente en reposo (~0 % CPU sin juego):** Permanece dormido en la bandeja del sistema sin hilos de fondo, sin polling de disco, sin sockets ni atajos ocupados mientras Rocket League está cerrado. Al abrir Rocket League, arranca automáticamente una **nueva sesión en modo compacto** y muestra el overlay; al cerrar el juego, vuelve a reposo.
 - **Restaurar última sesión (`F10`):** Si cerraste Rocket League sin querer o crasheó, puedes pulsar **`F10`** (o desde la bandeja) para recuperar la sesión anterior. En cuanto empiece el 1.er partido de la nueva sesión, la restauración queda bloqueada definitivamente.
 - **HUD minimalista con 2 modos:**
   - **Compacto (por defecto):** `[2v2] 1633 (+18)  •  5W - 3L  •  Racha: 3W` (más aviso `F10: restaurar` solo antes del 1.er partido si existe sesión previa).
-  - **Expandido (`F8`):** Resumen de sesión (con contador de MVPs), selector de playlist, mini gráfica *sparkline* de MMR dibujada con `QPainter` y lista de los últimos partidos (`#1 | 2v2 | W | 3-1 | +9 ★ MVP`).
-- **Posicionamiento libre (`F9`):** Desbloquea el overlay para arrastrarlo a cualquier esquina y guarda las coordenadas en `config.json`.
+  - **Expandido (`F8`):** Resumen de sesión (con contador de MVPs), selector de playlist, mini gráfica *sparkline* de MMR dibujada con `QPainter` (tramos verdes en victorias, rojos en derrotas y discontinua ámbar si está pendiente) y lista de los últimos partidos (`#1 | 2v2 | W | 3-1 | +9 ★ MVP`).
+- **Posicionamiento y escalado libre (`F9`):** Desbloquea el overlay para moverlo y escalarlo (65 %–200 % con tirador en esquina, rueda del ratón o botones `− / 100% / +` debajo del overlay sin ensancharlo) guardando posición y tamaño en `config.json`.
 - **Auto-ocultado opcional:** Oculta el overlay durante el partido activo y lo vuelve a mostrar al terminar o en menús.
 - **Persistencia local histórica:** Base de datos SQLite en `data/tracker.db` con tablas `sessions`, `session_playlists`, `matches` (incluyendo `is_mvp`) y `mmr_history`.
 
@@ -88,9 +88,9 @@ Esto habilita el *flip model* moderno de DXGI en Windows 11, logrando una latenc
 | Atajo / Acción | Función |
 |---|---|
 | **`F8`** | Expandir / Contraer gráfica de MMR e historial de partidos *(activo mientras RL está abierto)* |
-| **`F9`** | Desbloquear / Bloquear posición (arrastra para mover y guarda en `config.json`) |
+| **`F9`** | Desbloquear / Bloquear posición y tamaño (arrastra para mover, rueda o esquina para escalar y guarda en `config.json`) |
 | **`F10`** | Restaurar última sesión (disponible solo antes de que empiece el 1.er partido de la nueva sesión) |
-| **Icono en bandeja del sistema** | Estado (Activo / En reposo), Expandir/Contraer, Bloquear/Mover, Auto-ocultar en partido, Iniciar con Windows, Playlist activa, Restaurar última sesión (`F10`), **Sincronizar MMR ahora (pantalla)**, Nueva sesión, **Configuración** (*Activar Stats API*, *Comprobar actualizaciones...*, *Abrir carpeta de datos*, *Abrir archivo de logs*) y Salir |
+| **Icono en bandeja del sistema** | Estado (Activo / En reposo), Expandir/Contraer, Bloquear posición y tamaño, Auto-ocultar en partido, Iniciar con Windows, Playlist activa, Restaurar última sesión (`F10`), Nueva sesión, **Configuración** (*Activar Stats API*, *Confirmar MMR en marcador (OCR)*, *Comprobar actualizaciones...*, *Abrir carpeta de datos*, *Abrir archivo de logs*) y Salir |
 
 ---
 
@@ -143,13 +143,13 @@ pytest -v
 ### Compilar y publicar una nueva Release en GitHub
 - **Compilar todo (app + `RocketStats.zip` + `RocketStats-src.zip` + `RocketStatsInstaller.exe`):**
   ```powershell
-  .\.venv\Scripts\python.exe build_exe.py --version v0.1
+  .\.venv\Scripts\python.exe build_exe.py --version v0.2
   ```
 - **Publicar una nueva Release completa en GitHub en 1 comando:**
   ```powershell
-  .\.venv\Scripts\python.exe publish_release.py v0.2 --notes "Mejoras y correcciones"
+  .\.venv\Scripts\python.exe publish_release.py v0.3 --notes "Mejoras y correcciones"
   ```
 - **Publicar una actualización rápida solo de código en `src/` (sin recompilar los `.exe`):**
   ```powershell
-  .\.venv\Scripts\python.exe publish_release.py v0.2 --update-only --notes "Mejoras en overlay"
+  .\.venv\Scripts\python.exe publish_release.py v0.3 --update-only --notes "Mejoras en overlay"
   ```

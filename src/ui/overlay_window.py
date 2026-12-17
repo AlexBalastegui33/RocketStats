@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import sys
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -15,18 +15,22 @@ from PySide6.QtGui import (
     QPainterPath,
     QPaintEvent,
     QPen,
+    QResizeEvent,
     QShowEvent,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from src.config import MAX_UI_SCALE, MIN_UI_SCALE, clamp_ui_scale
 from src.models import (
     PLAYLISTS,
     MatchRecord,
@@ -104,32 +108,65 @@ class MmrSparklineWidget(QWidget):
         super().__init__(parent)
         self._history: list[int] = []
         self._start_mmr: int | None = None
-        self.setMinimumHeight(86)
-        self.setMaximumHeight(96)
+        self._estimated_mmr: int | None = None
+        self._scale: float = 1.0
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.set_scale(1.0)
 
-    def set_data(self, history: list[int], start_mmr: int | None) -> None:
+    def set_scale(self, scale: float) -> None:
+        self._scale = clamp_ui_scale(scale)
+        min_h = max(56, round(86 * self._scale))
+        max_h = max(62, round(96 * self._scale))
+        self.setMinimumHeight(min_h)
+        self.setMaximumHeight(max_h)
+        self.updateGeometry()
+        self.update()
+
+    def set_data(
+        self,
+        history: list[int],
+        start_mmr: int | None,
+        estimated_mmr: int | None = None,
+    ) -> None:
         self._history = list(history)
         self._start_mmr = start_mmr
+        self._estimated_mmr = estimated_mmr
         self.update()
+
+    @staticmethod
+    def segment_color(prev_val: int, curr_val: int) -> QColor:
+        """Return emerald green for ascending, coral red for descending, slate for flat."""
+        if curr_val > prev_val:
+            return QColor(COLOR_POSITIVE)
+        if curr_val < prev_val:
+            return QColor(COLOR_NEGATIVE)
+        return QColor(COLOR_TEXT_SECONDARY)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
+        s = self._scale
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
 
         # Subtle chart container background
         bg_path = QPainterPath()
-        bg_path.addRoundedRect(rect, 8.0, 8.0)
+        bg_path.addRoundedRect(rect, 8.0 * s, 8.0 * s)
         painter.fillPath(bg_path, QColor(20, 25, 33, 185))
         painter.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
         painter.drawPath(bg_path)
 
-        if len(self._history) < 2:
+        has_estimate = self._estimated_mmr is not None and len(self._history) >= 1
+        all_values = (
+            self._history + [self._estimated_mmr]
+            if has_estimate and self._estimated_mmr is not None
+            else self._history
+        )
+        if len(all_values) < 2:
             painter.setPen(QColor(COLOR_TEXT_MUTED))
-            font = QFont("Segoe UI", 8)
+            font = QFont("Segoe UI")
+            font.setPointSizeF(max(5.5, 8.0 * s))
             painter.setFont(font)
             msg = (
                 f"MMR base: {self._history[0]}  •  Esperando partidos..."
@@ -139,10 +176,10 @@ class MmrSparklineWidget(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, msg)
             return
 
-        pad_left = 44.0
-        pad_right = 14.0
-        pad_top = 14.0
-        pad_bottom = 14.0
+        pad_left = 44.0 * s
+        pad_right = 14.0 * s
+        pad_top = 14.0 * s
+        pad_bottom = 14.0 * s
         plot = QRectF(
             rect.left() + pad_left,
             rect.top() + pad_top,
@@ -150,7 +187,8 @@ class MmrSparklineWidget(QWidget):
             max(10.0, rect.height() - pad_top - pad_bottom),
         )
 
-        values = self._history
+        values = all_values
+        confirmed_count = len(self._history)
         baseline = self._start_mmr if self._start_mmr is not None else values[0]
         min_v = min(min(values), baseline)
         max_v = max(max(values), baseline)
@@ -173,45 +211,57 @@ class MmrSparklineWidget(QWidget):
 
         # Dashed baseline at session start MMR
         base_y = to_y(float(baseline))
-        dash_pen = QPen(QColor(148, 163, 184, 95), 1.0, Qt.PenStyle.DashLine)
+        dash_pen = QPen(QColor(148, 163, 184, 95), max(1.0, 1.0 * s), Qt.PenStyle.DashLine)
         painter.setPen(dash_pen)
         painter.drawLine(QPointF(plot.left(), base_y), QPointF(plot.right(), base_y))
 
-        # Determine overall trend color
-        net = values[-1] - baseline
-        line_color = QColor(COLOR_POSITIVE if net >= 0 else COLOR_NEGATIVE)
+        # Draw each confirmed segment colored by its own direction:
+        # ascending (win) = emerald green, descending (loss) = coral red, flat = slate.
+        confirmed_points = points[:confirmed_count]
+        if len(confirmed_points) >= 2:
+            for idx in range(1, confirmed_count):
+                seg_color = self.segment_color(values[idx - 1], values[idx])
+                p0 = confirmed_points[idx - 1]
+                p1 = confirmed_points[idx]
 
-        # Area fill under sparkline
-        area_path = QPainterPath()
-        area_path.moveTo(points[0].x(), plot.bottom())
-        for pt in points:
-            area_path.lineTo(pt)
-        area_path.lineTo(points[-1].x(), plot.bottom())
-        area_path.closeSubpath()
+                # Per-segment subtle area fill under the line
+                seg_area = QPainterPath()
+                seg_area.moveTo(p0.x(), plot.bottom())
+                seg_area.lineTo(p0)
+                seg_area.lineTo(p1)
+                seg_area.lineTo(p1.x(), plot.bottom())
+                seg_area.closeSubpath()
 
-        grad = QLinearGradient(0.0, plot.top(), 0.0, plot.bottom())
-        top_fill = QColor(line_color)
-        top_fill.setAlpha(68)
-        bot_fill = QColor(line_color)
-        bot_fill.setAlpha(4)
-        grad.setColorAt(0.0, top_fill)
-        grad.setColorAt(1.0, bot_fill)
-        painter.fillPath(area_path, grad)
+                grad = QLinearGradient(0.0, plot.top(), 0.0, plot.bottom())
+                top_fill = QColor(seg_color)
+                top_fill.setAlpha(62)
+                bot_fill = QColor(seg_color)
+                bot_fill.setAlpha(4)
+                grad.setColorAt(0.0, top_fill)
+                grad.setColorAt(1.0, bot_fill)
+                painter.fillPath(seg_area, grad)
 
-        # Sparkline stroke
-        line_path = QPainterPath()
-        line_path.moveTo(points[0])
-        for pt in points[1:]:
-            line_path.lineTo(pt)
-        stroke_pen = QPen(line_color, 2.0)
-        stroke_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        stroke_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(stroke_pen)
-        painter.drawPath(line_path)
+            for idx in range(1, confirmed_count):
+                seg_color = self.segment_color(values[idx - 1], values[idx])
+                stroke_pen = QPen(seg_color, max(1.3, 2.0 * s))
+                stroke_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                stroke_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(stroke_pen)
+                painter.drawLine(confirmed_points[idx - 1], confirmed_points[idx])
+
+        # Dashed amber preview segment for pending estimated MMR
+        if has_estimate and len(points) >= 2:
+            est_pen = QPen(QColor(COLOR_PENDING), max(1.3, 1.9 * s), Qt.PenStyle.DashLine)
+            est_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(est_pen)
+            painter.drawLine(points[-2], points[-1])
 
         # Data points
         for idx, pt in enumerate(points):
-            if idx == 0:
+            is_est_point = has_estimate and idx == len(points) - 1
+            if is_est_point:
+                dot_color = QColor(COLOR_PENDING)
+            elif idx == 0:
                 dot_color = QColor(COLOR_ACCENT)
             elif values[idx] > values[idx - 1]:
                 dot_color = QColor(COLOR_POSITIVE)
@@ -220,44 +270,133 @@ class MmrSparklineWidget(QWidget):
             else:
                 dot_color = QColor(COLOR_TEXT_SECONDARY)
 
-            radius = 3.2 if idx == len(points) - 1 else 2.3
-            painter.setPen(QPen(QColor(13, 17, 23), 1.0))
+            radius = (3.2 if idx == len(points) - 1 else 2.3) * s
+            painter.setPen(QPen(QColor(13, 17, 23), max(0.8, 1.0 * s)))
             painter.setBrush(dot_color)
             painter.drawEllipse(pt, radius, radius)
 
         # Left-axis Min/Max numeric labels (tabular font)
-        axis_font = QFont("Consolas", 8)
+        axis_font = QFont("Consolas")
+        axis_font.setPointSizeF(max(5.5, 8.0 * s))
         painter.setFont(axis_font)
         painter.setPen(QColor(COLOR_TEXT_MUTED))
+        label_h = 14.0 * s
         painter.drawText(
-            QRectF(rect.left() + 4, plot.top() - 6, pad_left - 8, 14),
+            QRectF(rect.left() + 4.0 * s, plot.top() - 6.0 * s, pad_left - 8.0 * s, label_h),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             str(max(values)),
         )
         painter.drawText(
-            QRectF(rect.left() + 4, plot.bottom() - 8, pad_left - 8, 14),
+            QRectF(rect.left() + 4.0 * s, plot.bottom() - 8.0 * s, pad_left - 8.0 * s, label_h),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             str(min(values)),
         )
+
+
+class _ResizeGripWidget(QWidget):
+    """Subtle bottom-right corner handle shown only when unlocked (F9) to scale the HUD."""
+
+    def __init__(self, overlay: OverlayWindow, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._overlay = overlay
+        self._dragging = False
+        self._start_global = QPoint()
+        self._start_scale = 1.0
+        self._start_w = 1
+        self._start_h = 1
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self.setToolTip("Arrastra para escalar el overlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    @staticmethod
+    def segment_color(prev_val: int, curr_val: int) -> QColor:
+        """Return emerald green for ascending, coral red for descending, slate for flat."""
+        if curr_val > prev_val:
+            return QColor(COLOR_POSITIVE)
+        if curr_val < prev_val:
+            return QColor(COLOR_NEGATIVE)
+        return QColor(COLOR_TEXT_SECONDARY)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(56, 189, 248, 210), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+
+        w = float(self.width())
+        h = float(self.height())
+        # Three crisp diagonal grip lines in bottom-right corner
+        for offset in (4.5, 8.5, 12.5):
+            if offset < min(w, h) - 1.5:
+                painter.drawLine(
+                    QPointF(w - offset, h - 2.5),
+                    QPointF(w - 2.5, h - offset),
+                )
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self._overlay.is_locked and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start_global = event.globalPosition().toPoint()
+            self._start_scale = self._overlay.ui_scale
+            self._start_w = max(1, self._overlay.width())
+            self._start_h = max(1, self._overlay.height())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._dragging and not self._overlay.is_locked:
+            cur = event.globalPosition().toPoint()
+            dx = float(cur.x() - self._start_global.x())
+            dy = float(cur.y() - self._start_global.y())
+            sw = float(self._start_w)
+            sh = float(self._start_h)
+
+            if sh < 100.0 and abs(dy) > abs(dx) * 1.5:
+                ratio = 1.0 + (dy / 220.0)
+            else:
+                ratio = (sw * (sw + dx) + sh * (sh + dy)) / (sw * sw + sh * sh)
+
+            new_scale = clamp_ui_scale(self._start_scale * ratio)
+            self._overlay.set_scale(new_scale, emit=False)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._dragging:
+            self._dragging = False
+            if abs(self._overlay.ui_scale - self._start_scale) >= 0.005:
+                self._overlay.scale_changed.emit(self._overlay.ui_scale)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class OverlayWindow(QWidget):
     """Frameless, always-on-top, click-through transparent HUD overlay."""
 
     position_changed = Signal(int, int)
+    scale_changed = Signal(float)
     playlist_selected = Signal(int)
+
+    SCALE_STEP = 0.05
 
     def __init__(
         self,
         *,
         x: int = 24,
         y: int = 24,
+        ui_scale: float = 1.0,
         locked: bool = True,
         expanded: bool = False,
         auto_hide_in_match: bool = False,
         max_recent_matches: int = 8,
     ) -> None:
         super().__init__(None)
+        self._scale = clamp_ui_scale(ui_scale)
         self._locked = locked
         self._expanded = expanded
         self._auto_hide_in_match = auto_hide_in_match
@@ -266,6 +405,11 @@ class OverlayWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._last_snapshot: SessionSnapshot | None = None
         self._playlist_buttons: dict[int, QPushButton] = {}
+
+        self._wheel_save_timer = QTimer(self)
+        self._wheel_save_timer.setSingleShot(True)
+        self._wheel_save_timer.setInterval(250)
+        self._wheel_save_timer.timeout.connect(lambda: self.scale_changed.emit(self._scale))
 
         self._setup_window_flags()
         self._build_ui()
@@ -285,103 +429,171 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
     def _build_ui(self) -> None:
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(0, 0, 0, 0)
+        self._root_layout.setSpacing(0)
+        self._root_layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         self._card = QFrame(self)
         self._card.setObjectName("hudCard")
-        card_layout = QVBoxLayout(self._card)
-        card_layout.setContentsMargins(14, 9, 14, 9)
-        card_layout.setSpacing(8)
-        root_layout.addWidget(self._card)
+        self._card_layout = QVBoxLayout(self._card)
+        self._card_layout.setContentsMargins(14, 9, 14, 9)
+        self._card_layout.setSpacing(8)
+        self._root_layout.addWidget(self._card)
 
         # ---- Compact Pill Header ----
-        pill_row = QHBoxLayout()
-        pill_row.setContentsMargins(0, 0, 0, 0)
-        pill_row.setSpacing(6)
+        self._pill_row = QHBoxLayout()
+        self._pill_row.setContentsMargins(0, 0, 0, 0)
+        self._pill_row.setSpacing(6)
 
         self._pill_label = QLabel(self._card)
         self._pill_label.setTextFormat(Qt.TextFormat.RichText)
-        self._pill_label.setFont(self._mono_font(10, bold=True))
-        pill_row.addWidget(self._pill_label)
+        self._pill_row.addWidget(self._pill_label)
+        self._pill_row.addStretch(1)
 
-        self._restore_badge = QLabel("F10: restaurar", self._card)
-        self._restore_badge.setObjectName("restoreBadge")
-        self._restore_badge.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
-        self._restore_badge.setVisible(False)
-        pill_row.addWidget(self._restore_badge)
-
-        self._unlock_badge = QLabel("MOVER (F9)", self._card)
-        self._unlock_badge.setObjectName("unlockBadge")
-        self._unlock_badge.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-        pill_row.addWidget(self._unlock_badge)
-        pill_row.addStretch(1)
-
-        card_layout.addLayout(pill_row)
+        self._card_layout.addLayout(self._pill_row)
 
         # ---- Expanded Panel ----
         self._expanded_panel = QWidget(self._card)
-        exp_layout = QVBoxLayout(self._expanded_panel)
-        exp_layout.setContentsMargins(0, 4, 0, 2)
-        exp_layout.setSpacing(8)
+        self._exp_layout = QVBoxLayout(self._expanded_panel)
+        self._exp_layout.setContentsMargins(0, 4, 0, 2)
+        self._exp_layout.setSpacing(8)
 
         # Thin horizontal divider
         divider = QFrame(self._expanded_panel)
         divider.setFrameShape(QFrame.Shape.HLine)
         divider.setStyleSheet("background-color: rgba(255, 255, 255, 24); max-height: 1px;")
-        exp_layout.addWidget(divider)
+        self._exp_layout.addWidget(divider)
 
         # Summary meta row + playlist pills
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(8)
+        self._meta_row = QHBoxLayout()
+        self._meta_row.setContentsMargins(0, 0, 0, 0)
+        self._meta_row.setSpacing(8)
 
         self._summary_label = QLabel(self._expanded_panel)
         self._summary_label.setTextFormat(Qt.TextFormat.RichText)
-        self._summary_label.setFont(QFont("Segoe UI", 8))
-        meta_row.addWidget(self._summary_label)
-        meta_row.addStretch(1)
+        self._meta_row.addWidget(self._summary_label)
+        self._meta_row.addStretch(1)
 
         for pid in (11, 13, 10):
             info = PLAYLISTS[pid]
             btn = QPushButton(info.short_name, self._expanded_panel)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(20)
-            btn.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
             btn.clicked.connect(lambda _checked=False, p=pid: self.playlist_selected.emit(p))
             self._playlist_buttons[pid] = btn
-            meta_row.addWidget(btn)
+            self._meta_row.addWidget(btn)
 
-        exp_layout.addLayout(meta_row)
+        self._exp_layout.addLayout(self._meta_row)
 
         # QPainter Sparkline
         self._sparkline = MmrSparklineWidget(self._expanded_panel)
-        exp_layout.addWidget(self._sparkline)
+        self._exp_layout.addWidget(self._sparkline)
 
         # Recent matches container
         self._matches_header = QLabel("ÚLTIMOS PARTIDOS", self._expanded_panel)
-        self._matches_header.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-        self._matches_header.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; letter-spacing: 0.8px;")
-        exp_layout.addWidget(self._matches_header)
+        self._exp_layout.addWidget(self._matches_header)
 
         self._matches_list_label = QLabel(self._expanded_panel)
         self._matches_list_label.setTextFormat(Qt.TextFormat.RichText)
-        self._matches_list_label.setFont(self._mono_font(9))
         self._matches_list_label.setStyleSheet("line-height: 135%;")
-        exp_layout.addWidget(self._matches_list_label)
+        self._exp_layout.addWidget(self._matches_list_label)
 
-        card_layout.addWidget(self._expanded_panel)
+        self._card_layout.addWidget(self._expanded_panel)
 
-    def _mono_font(self, size: int, *, bold: bool = False) -> QFont:
-        font = QFont("Cascadia Mono", size)
+        # ---- Bottom Action Footer (F10 restore badge & F9 move/scale controls) ----
+        # Placed strictly BELOW the overlay so toggling F9/F10 never shifts horizontal width.
+        self._footer_bar = QWidget(self._card)
+        self._footer_layout = QHBoxLayout(self._footer_bar)
+        self._footer_layout.setContentsMargins(0, 2, 14, 0)
+        self._footer_layout.setSpacing(6)
+
+        self._restore_badge = QLabel("F10: restaurar", self._footer_bar)
+        self._restore_badge.setObjectName("restoreBadge")
+        self._restore_badge.setVisible(False)
+        self._footer_layout.addWidget(self._restore_badge)
+
+        self._unlock_bar = QWidget(self._footer_bar)
+        self._unlock_bar_layout = QHBoxLayout(self._unlock_bar)
+        self._unlock_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._unlock_bar_layout.setSpacing(4)
+
+        self._scale_down_btn = QPushButton("−", self._unlock_bar)
+        self._scale_down_btn.setObjectName("scaleBtn")
+        self._scale_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._scale_down_btn.setToolTip("Reducir tamaño (rueda abajo)")
+        self._scale_down_btn.clicked.connect(lambda _c=False: self.adjust_scale(-self.SCALE_STEP))
+        self._unlock_bar_layout.addWidget(self._scale_down_btn)
+
+        self._scale_reset_btn = QPushButton("100%", self._unlock_bar)
+        self._scale_reset_btn.setObjectName("scaleValueBtn")
+        self._scale_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._scale_reset_btn.setToolTip("Clic para restablecer 100%")
+        self._scale_reset_btn.clicked.connect(lambda _c=False: self.set_scale(1.0, emit=True))
+        self._unlock_bar_layout.addWidget(self._scale_reset_btn)
+
+        self._scale_up_btn = QPushButton("+", self._unlock_bar)
+        self._scale_up_btn.setObjectName("scaleBtn")
+        self._scale_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._scale_up_btn.setToolTip("Aumentar tamaño (rueda arriba)")
+        self._scale_up_btn.clicked.connect(lambda _c=False: self.adjust_scale(self.SCALE_STEP))
+        self._unlock_bar_layout.addWidget(self._scale_up_btn)
+
+        self._unlock_badge = QLabel("F9: fijar", self._unlock_bar)
+        self._unlock_badge.setObjectName("unlockBadge")
+        self._unlock_badge.setToolTip(
+            "Arrastra para mover • Rueda o esquina para escalar • Pulsa F9 para bloquear"
+        )
+        self._unlock_bar_layout.addWidget(self._unlock_badge)
+
+        self._footer_layout.addWidget(self._unlock_bar)
+        self._footer_layout.addStretch(1)
+        self._footer_bar.setVisible(False)
+        self._card_layout.addWidget(self._footer_bar)
+
+        # Floating bottom-right corner resize grip (only visible when unlocked)
+        self._resize_grip = _ResizeGripWidget(self, self._card)
+        self._resize_grip.setVisible(not self._locked)
+        self._resize_grip.raise_()
+
+    def _mono_font(self, base_size: float, *, bold: bool = False) -> QFont:
+        font = QFont("Cascadia Mono")
         font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setPointSizeF(max(5.5, base_size * self._scale))
         font.setBold(bold)
         return font
+
+    def _ui_font(
+        self,
+        base_size: float,
+        *,
+        weight: QFont.Weight = QFont.Weight.Normal,
+    ) -> QFont:
+        font = QFont("Segoe UI")
+        font.setPointSizeF(max(5.5, base_size * self._scale))
+        font.setWeight(weight)
+        return font
+
+    def _px(self, base_px: float, *, minimum: int = 1) -> int:
+        return max(minimum, round(base_px * self._scale))
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         _apply_win32_click_through(int(self.winId()), self._locked)
+        self._position_resize_grip()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._position_resize_grip()
+
+    def _position_resize_grip(self) -> None:
+        grip_size = max(16, min(28, round(18 * self._scale)))
+        self._resize_grip.setFixedSize(grip_size, grip_size)
+        pad = max(2, round(3 * self._scale))
+        self._resize_grip.move(
+            max(0, self._card.width() - grip_size - pad),
+            max(0, self._card.height() - grip_size - pad),
+        )
+        self._resize_grip.raise_()
 
     @property
     def is_locked(self) -> bool:
@@ -390,6 +602,22 @@ class OverlayWindow(QWidget):
     @property
     def is_expanded(self) -> bool:
         return self._expanded
+
+    @property
+    def ui_scale(self) -> float:
+        return self._scale
+
+    def set_scale(self, scale: float, *, emit: bool = False) -> None:
+        new_scale = clamp_ui_scale(scale)
+        if abs(new_scale - self._scale) < 0.005:
+            return
+        self._scale = new_scale
+        self._refresh_visual_mode()
+        if emit:
+            self.scale_changed.emit(self._scale)
+
+    def adjust_scale(self, delta: float, *, emit: bool = True) -> None:
+        self.set_scale(self._scale + delta, emit=emit)
 
     def set_locked(self, locked: bool) -> None:
         if self._locked == locked:
@@ -418,35 +646,140 @@ class OverlayWindow(QWidget):
         self._apply_visibility()
 
     def _refresh_visual_mode(self) -> None:
+        s = self._scale
         border = COLOR_BORDER_LOCKED if self._locked else COLOR_BORDER_UNLOCKED
+        card_radius = self._px(12, minimum=6)
+        badge_radius = self._px(4, minimum=3)
+        pad_v = self._px(1, minimum=1)
+        pad_h = self._px(6, minimum=3)
+
+        # Scaled layouts
+        self._card_layout.setContentsMargins(
+            self._px(14, minimum=8),
+            self._px(9, minimum=5),
+            self._px(14, minimum=8),
+            self._px(9, minimum=5),
+        )
+        self._card_layout.setSpacing(self._px(8, minimum=4))
+        self._pill_row.setSpacing(self._px(6, minimum=3))
+        self._footer_layout.setContentsMargins(
+            0,
+            self._px(2, minimum=1),
+            self._px(14, minimum=10) if not self._locked else 0,
+            0,
+        )
+        self._footer_layout.setSpacing(self._px(6, minimum=3))
+        self._unlock_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._unlock_bar_layout.setSpacing(self._px(4, minimum=2))
+        self._exp_layout.setContentsMargins(0, self._px(4, minimum=2), 0, self._px(2, minimum=1))
+        self._exp_layout.setSpacing(self._px(8, minimum=4))
+        self._meta_row.setSpacing(self._px(8, minimum=4))
+
+        # Scaled fonts
+        self._pill_label.setFont(self._mono_font(10.0, bold=True))
+        self._restore_badge.setFont(self._ui_font(7.0, weight=QFont.Weight.DemiBold))
+        self._unlock_badge.setFont(self._ui_font(7.0, weight=QFont.Weight.Bold))
+        self._scale_down_btn.setFont(self._ui_font(8.0, weight=QFont.Weight.Bold))
+        self._scale_up_btn.setFont(self._ui_font(8.0, weight=QFont.Weight.Bold))
+        self._scale_reset_btn.setFont(self._mono_font(7.5, bold=True))
+        self._summary_label.setFont(self._ui_font(8.0))
+        self._matches_header.setFont(self._ui_font(7.0, weight=QFont.Weight.Bold))
+        self._matches_header.setStyleSheet(
+            f"color: {COLOR_TEXT_MUTED}; letter-spacing: {0.8 * s:.2f}px;"
+        )
+        self._matches_list_label.setFont(self._mono_font(9.0))
+
+        # Scaled button sizes & labels
+        scale_btn_h = self._px(18, minimum=14)
+        scale_btn_w = self._px(18, minimum=14)
+        self._scale_down_btn.setFixedSize(scale_btn_w, scale_btn_h)
+        self._scale_up_btn.setFixedSize(scale_btn_w, scale_btn_h)
+        self._scale_reset_btn.setFixedHeight(scale_btn_h)
+        self._scale_reset_btn.setText(f"{round(s * 100)}%")
+        self._scale_down_btn.setEnabled(s > MIN_UI_SCALE + 0.005)
+        self._scale_up_btn.setEnabled(s < MAX_UI_SCALE - 0.005)
+
+        pl_btn_h = self._px(20, minimum=14)
+        pl_btn_font = self._ui_font(7.0, weight=QFont.Weight.DemiBold)
+        for btn in self._playlist_buttons.values():
+            btn.setFixedHeight(pl_btn_h)
+            btn.setFont(pl_btn_font)
+
+        self._sparkline.set_scale(s)
+
         self._card.setStyleSheet(
             f"""
             QFrame#hudCard {{
                 background-color: {COLOR_BG};
                 border: 1px solid {border};
-                border-radius: 12px;
+                border-radius: {card_radius}px;
             }}
             QLabel#unlockBadge {{
                 color: #0B1220;
                 background-color: {COLOR_ACCENT};
-                border-radius: 4px;
-                padding: 1px 6px;
+                border-radius: {badge_radius}px;
+                padding: {pad_v}px {pad_h}px;
             }}
             QLabel#restoreBadge {{
                 color: {COLOR_MVP};
                 background-color: rgba(251, 191, 36, 26);
                 border: 1px solid rgba(251, 191, 36, 100);
-                border-radius: 4px;
-                padding: 1px 6px;
+                border-radius: {badge_radius}px;
+                padding: {pad_v}px {pad_h}px;
+            }}
+            QPushButton#scaleBtn {{
+                color: {COLOR_TEXT_PRIMARY};
+                background-color: rgba(56, 189, 248, 35);
+                border: 1px solid rgba(56, 189, 248, 130);
+                border-radius: {badge_radius}px;
+                padding: 0px;
+            }}
+            QPushButton#scaleBtn:hover {{
+                background-color: rgba(56, 189, 248, 75);
+            }}
+            QPushButton#scaleBtn:disabled {{
+                color: {COLOR_TEXT_MUTED};
+                background-color: rgba(255, 255, 255, 10);
+                border-color: rgba(255, 255, 255, 20);
+            }}
+            QPushButton#scaleValueBtn {{
+                color: {COLOR_ACCENT};
+                background-color: rgba(15, 23, 42, 180);
+                border: 1px solid rgba(56, 189, 248, 110);
+                border-radius: {badge_radius}px;
+                padding: 0px {self._px(5, minimum=3)}px;
+            }}
+            QPushButton#scaleValueBtn:hover {{
+                background-color: rgba(56, 189, 248, 45);
+                color: {COLOR_TEXT_PRIMARY};
             }}
             """
         )
-        self._unlock_badge.setVisible(not self._locked)
+
+        if self._last_snapshot is not None:
+            self._update_playlist_buttons(self._last_snapshot.active_playlist_id)
+
+        self._unlock_bar.setVisible(not self._locked)
+        self._resize_grip.setVisible(not self._locked)
+        self._sync_footer_visibility()
         self._expanded_panel.setVisible(self._expanded)
         self.setCursor(
             Qt.CursorShape.ArrowCursor if self._locked else Qt.CursorShape.OpenHandCursor
         )
+
+        self._card.updateGeometry()
+        self._root_layout.activate()
         self.adjustSize()
+        self._position_resize_grip()
+
+    def _sync_footer_visibility(self) -> None:
+        show_restore = bool(
+            self._last_snapshot is not None
+            and self._last_snapshot.can_restore_previous
+            and self._last_snapshot.total_matches == 0
+        )
+        self._restore_badge.setVisible(show_restore)
+        self._footer_bar.setVisible(show_restore or not self._locked)
 
     def _apply_visibility(self) -> None:
         if not self._game_active and self._locked:
@@ -474,12 +807,10 @@ class OverlayWindow(QWidget):
         pl = snapshot.active_playlist
 
         self._pill_label.setText(self._render_compact_html(pl))
-        self._restore_badge.setVisible(
-            snapshot.can_restore_previous and snapshot.total_matches == 0
-        )
+        self._sync_footer_visibility()
         self._summary_label.setText(self._render_summary_html(pl, snapshot.total_matches))
         self._update_playlist_buttons(snapshot.active_playlist_id)
-        self._sparkline.set_data(pl.mmr_history, pl.start_mmr)
+        self._sparkline.set_data(pl.mmr_history, pl.start_mmr, pl.estimated_mmr)
         self._matches_list_label.setText(
             self._render_recent_matches_html(snapshot.recent_matches(self._max_recent_matches))
         )
@@ -488,15 +819,27 @@ class OverlayWindow(QWidget):
         self._apply_visibility()
 
     def _render_compact_html(self, pl: PlaylistSessionStats) -> str:
-        mmr_str = str(pl.current_mmr) if pl.current_mmr is not None else "----"
-        net = pl.net_mmr_delta
+        is_estimated = pl.pending_matches > 0 and (
+            pl.estimated_mmr is not None or pl.estimated_net_delta is not None
+        )
+        if is_estimated and pl.estimated_mmr is not None:
+            mmr_str = f"≈{pl.estimated_mmr}"
+        elif pl.current_mmr is not None:
+            mmr_str = str(pl.current_mmr)
+        else:
+            mmr_str = "----"
+
+        net = pl.estimated_net_delta if is_estimated else pl.net_mmr_delta
         if net is None or net == 0:
             delta_color = COLOR_TEXT_SECONDARY
+        elif is_estimated:
+            delta_color = COLOR_PENDING
         elif net > 0:
             delta_color = COLOR_POSITIVE
         else:
             delta_color = COLOR_NEGATIVE
-        delta_str = format_mmr_delta(net if net is not None else 0)
+        raw_delta = format_mmr_delta(net if net is not None else 0)
+        delta_str = f"≈{raw_delta}" if is_estimated else raw_delta
 
         if pl.streak_type == "W" and pl.streak_count > 0:
             streak_color = COLOR_POSITIVE
@@ -527,7 +870,12 @@ class OverlayWindow(QWidget):
 
     def _render_summary_html(self, pl: PlaylistSessionStats, total_matches: int) -> str:
         start_str = str(pl.start_mmr) if pl.start_mmr is not None else "—"
-        curr_str = str(pl.current_mmr) if pl.current_mmr is not None else "—"
+        if pl.pending_matches > 0 and pl.estimated_mmr is not None:
+            curr_str = f"≈{pl.estimated_mmr}"
+        elif pl.current_mmr is not None:
+            curr_str = str(pl.current_mmr)
+        else:
+            curr_str = "—"
         wr_str = f"{pl.win_rate:.0f}%" if pl.matches_played > 0 else "—"
         mvp_str = (
             f"  •  <span style='color:{COLOR_MVP};'>★ {pl.mvps} MVP</span>"
@@ -549,6 +897,8 @@ class OverlayWindow(QWidget):
         )
 
     def _update_playlist_buttons(self, active_playlist_id: int) -> None:
+        radius = self._px(5, minimum=3)
+        pad_h = self._px(7, minimum=4)
         for pid, btn in self._playlist_buttons.items():
             if pid == active_playlist_id:
                 btn.setStyleSheet(
@@ -557,8 +907,8 @@ class OverlayWindow(QWidget):
                         background-color: rgba(56, 189, 248, 45);
                         color: {COLOR_ACCENT};
                         border: 1px solid rgba(56, 189, 248, 160);
-                        border-radius: 5px;
-                        padding: 0px 7px;
+                        border-radius: {radius}px;
+                        padding: 0px {pad_h}px;
                     }}
                     """
                 )
@@ -569,8 +919,8 @@ class OverlayWindow(QWidget):
                         background-color: rgba(255, 255, 255, 10);
                         color: {COLOR_TEXT_SECONDARY};
                         border: 1px solid rgba(255, 255, 255, 20);
-                        border-radius: 5px;
-                        padding: 0px 7px;
+                        border-radius: {radius}px;
+                        padding: 0px {pad_h}px;
                     }}
                     QPushButton:hover {{
                         background-color: rgba(255, 255, 255, 24);
@@ -592,7 +942,10 @@ class OverlayWindow(QWidget):
             res_color = COLOR_POSITIVE if match.result == "W" else COLOR_NEGATIVE
             if match.is_pending or match.mmr_delta is None:
                 delta_color = COLOR_PENDING if match.is_pending else COLOR_TEXT_MUTED
-                delta_txt = "…"
+                if match.is_pending and match.estimated_mmr_delta is not None:
+                    delta_txt = f"≈{format_mmr_delta(match.estimated_mmr_delta)}"
+                else:
+                    delta_txt = "…"
             elif match.mmr_delta > 0:
                 delta_color = COLOR_POSITIVE
                 delta_txt = f"+{match.mmr_delta}"
@@ -625,7 +978,20 @@ class OverlayWindow(QWidget):
 
         return "<br/>".join(rows)
 
-    # ---- Mouse dragging when unlocked (F9) ----
+    # ---- Mouse dragging & wheel scaling when unlocked (F9) ----
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if not self._locked:
+            delta_y = event.angleDelta().y()
+            if delta_y != 0:
+                step = self.SCALE_STEP if delta_y > 0 else -self.SCALE_STEP
+                before = self._scale
+                self.set_scale(self._scale + step, emit=False)
+                if abs(self._scale - before) >= 0.005:
+                    self._wheel_save_timer.start()
+                event.accept()
+                return
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self._locked and event.button() == Qt.MouseButton.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()

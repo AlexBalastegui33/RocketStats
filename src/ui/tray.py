@@ -53,11 +53,11 @@ class TrackerTray(QObject):
     toggle_lock_requested = Signal()
     toggle_auto_hide_requested = Signal(bool)
     toggle_autostart_requested = Signal(bool)
+    toggle_scoreboard_ocr_requested = Signal(bool)
     playlist_auto_requested = Signal()
     playlist_selected = Signal(int)
     restore_session_requested = Signal()
     new_session_requested = Signal()
-    sync_mmr_now_requested = Signal()
     setup_stats_api_requested = Signal()
     check_updates_requested = Signal()
     open_data_folder_requested = Signal()
@@ -73,6 +73,7 @@ class TrackerTray(QObject):
         locked: bool = True,
         auto_hide: bool = False,
         autostart_enabled: bool = False,
+        scoreboard_ocr_enabled: bool = True,
         auto_detect_playlist: bool = True,
         active_playlist_id: int = 11,
         can_restore_previous: bool = False,
@@ -105,7 +106,7 @@ class TrackerTray(QObject):
         self._expand_action.triggered.connect(lambda _c: self.toggle_expand_requested.emit())
         self._menu.addAction(self._expand_action)
 
-        self._lock_action = QAction(f"Bloquear posición ({lock_hotkey})", self._menu)
+        self._lock_action = QAction(f"Bloquear posición y tamaño ({lock_hotkey})", self._menu)
         self._lock_action.setCheckable(True)
         self._lock_action.setChecked(locked)
         self._lock_action.triggered.connect(lambda _c: self.toggle_lock_requested.emit())
@@ -168,16 +169,22 @@ class TrackerTray(QObject):
         new_session_action.triggered.connect(lambda _c: self.new_session_requested.emit())
         self._menu.addAction(new_session_action)
 
-        sync_mmr_action = QAction("Sincronizar MMR ahora (pantalla)", self._menu)
-        sync_mmr_action.triggered.connect(lambda _c: self.sync_mmr_now_requested.emit())
-        self._menu.addAction(sync_mmr_action)
-
         # Settings submenu (zero-terminal controls for sharing the .exe)
         settings_menu = self._menu.addMenu("Configuración")
 
         setup_api_action = QAction("Activar / Verificar Stats API de RL", settings_menu)
         setup_api_action.triggered.connect(lambda _c: self.setup_stats_api_requested.emit())
         settings_menu.addAction(setup_api_action)
+
+        self._scoreboard_ocr_action = QAction(
+            "Confirmar MMR en marcador (OCR)", settings_menu
+        )
+        self._scoreboard_ocr_action.setCheckable(True)
+        self._scoreboard_ocr_action.setChecked(scoreboard_ocr_enabled)
+        self._scoreboard_ocr_action.triggered.connect(
+            lambda checked: self.toggle_scoreboard_ocr_requested.emit(checked)
+        )
+        settings_menu.addAction(self._scoreboard_ocr_action)
 
         check_updates_action = QAction("Comprobar actualizaciones...", settings_menu)
         check_updates_action.triggered.connect(
@@ -244,6 +251,7 @@ class TrackerTray(QObject):
         locked: bool,
         auto_hide: bool,
         autostart_enabled: bool,
+        scoreboard_ocr_enabled: bool,
         auto_detect_playlist: bool,
         active_playlist_id: int,
         can_restore_previous: bool,
@@ -252,6 +260,7 @@ class TrackerTray(QObject):
         self._lock_action.setChecked(locked)
         self._auto_hide_action.setChecked(auto_hide)
         self._autostart_action.setChecked(autostart_enabled)
+        self._scoreboard_ocr_action.setChecked(scoreboard_ocr_enabled)
         self._restore_action.setEnabled(can_restore_previous)
         if auto_detect_playlist:
             self._auto_playlist_action.setChecked(True)

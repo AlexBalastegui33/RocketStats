@@ -8,17 +8,24 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.collectors.log_watcher import LogWatcherWorker
-from src.collectors.scoreboard_ocr import ScoreboardOcrResult, ScoreboardOcrWorker
+from src.collectors.scoreboard_ocr import (
+    ScoreboardOcrResult,
+    ScoreboardOcrWorker,
+    format_ocr_debug_report,
+    test_ocr_on_image,
+)
 from src.collectors.simulator import SimulatorCollector
 from src.collectors.stats_api_client import StatsApiClientWorker
 from src.config import (
     AppConfig,
+    clamp_ui_scale,
     default_app_data_dir,
     ensure_stats_api_ini,
     is_stats_api_enabled,
@@ -104,6 +111,7 @@ class TrackerController(QObject):
         self._overlay = OverlayWindow(
             x=config.window_x,
             y=config.window_y,
+            ui_scale=config.ui_scale,
             locked=config.locked,
             expanded=initial_expanded,
             auto_hide_in_match=config.auto_hide_in_match,
@@ -118,6 +126,7 @@ class TrackerController(QObject):
             locked=config.locked,
             auto_hide=config.auto_hide_in_match,
             autostart_enabled=autostart_now,
+            scoreboard_ocr_enabled=config.scoreboard_ocr_enabled,
             auto_detect_playlist=config.auto_detect_playlist,
             active_playlist_id=self._session.get_snapshot().active_playlist_id,
             can_restore_previous=self._session.can_restore_previous,
@@ -132,8 +141,10 @@ class TrackerController(QObject):
         self._hotkeys = GlobalHotkeyManager(self)
         self._scoreboard_ocr = ScoreboardOcrWorker(self)
         self._scoreboard_ocr.ocr_completed.connect(self._on_scoreboard_ocr_completed)
+        self._scoreboard_ocr.menu_detected.connect(self._cancel_ocr_timers)
         self._ocr_timers: list[QTimer] = []
         self._ocr_scheduled_match_id: int | None = None
+        self._last_ocr_trigger_monotonic: float = 0.0
         self._threads: list[QThread] = []
         self._workers: list[object] = []
         self._api_worker: StatsApiClientWorker | None = None
@@ -169,17 +180,18 @@ class TrackerController(QObject):
         self._bridge.snapshot_updated.connect(self._on_snapshot_updated)
         self._update_check_finished.connect(self._on_update_check_finished)
         self._overlay.position_changed.connect(self._on_position_changed)
+        self._overlay.scale_changed.connect(self._on_scale_changed)
         self._overlay.playlist_selected.connect(self._on_manual_playlist_selected)
 
         self._tray.toggle_expand_requested.connect(self.toggle_expanded)
         self._tray.toggle_lock_requested.connect(self.toggle_locked)
         self._tray.toggle_auto_hide_requested.connect(self.set_auto_hide)
         self._tray.toggle_autostart_requested.connect(self.set_start_with_windows)
+        self._tray.toggle_scoreboard_ocr_requested.connect(self.set_scoreboard_ocr_enabled)
         self._tray.playlist_auto_requested.connect(self._on_auto_playlist_selected)
         self._tray.playlist_selected.connect(self._on_manual_playlist_selected)
         self._tray.restore_session_requested.connect(self.restore_previous_session)
         self._tray.new_session_requested.connect(self.start_new_session)
-        self._tray.sync_mmr_now_requested.connect(self._on_sync_mmr_now)
         self._tray.setup_stats_api_requested.connect(self._on_setup_stats_api_gui)
         self._tray.check_updates_requested.connect(self._on_check_updates_gui)
         self._tray.open_data_folder_requested.connect(self._on_open_data_folder)
@@ -346,13 +358,33 @@ class TrackerController(QObject):
         state = "conectado" if connected else "esperando partido"
         print(f"[StatsAPI] Estado: {state}", flush=True)
 
+    @staticmethod
+    def _match_needs_ocr_confirmation(snapshot: SessionSnapshot, playlist_id: int) -> bool:
+        """Return True if the latest match is pending, needs MVP, or was a mixed-batch combine."""
+        if not snapshot.matches:
+            return False
+        latest = snapshot.matches[-1]
+        if latest.playlist_id != playlist_id:
+            return False
+        if latest.is_pending:
+            return True
+        if latest.result == "W" and not latest.is_mvp:
+            return True
+        # Mixed-batch combine (e.g. instant-leave L + current W combined into -1 on the W):
+        # keep OCR active so scoreboard '+11 1449' can split both matches cleanly into -12 and +11!
+        pl_matches = [m for m in snapshot.matches if m.playlist_id == playlist_id]
+        if len(pl_matches) >= 2 and pl_matches[-2].mmr_delta is None:
+            return True
+        return False
+
     def _handle_skill_update(self, event: SkillUpdateEvent) -> None:
-        self._session.handle_skill_update(event)
+        snapshot = self._session.handle_skill_update(event)
+        if not self._match_needs_ocr_confirmation(snapshot, event.playlist_id):
+            self._cancel_ocr_timers()
 
     def _handle_live_score_update(self, event: LiveScoreEvent) -> None:
         self._session.handle_live_score_update(event)
-        # Clockless post-match Rich Presence arrives (~+8.3s) right when the scoreboard MMR
-        # is fully visible: trigger an immediate OCR snapshot if the latest match is pending!
+        # Clockless post-match Rich Presence (~+8s) arrives right as the scoreboard MMR appears.
         if event.is_final and not self._simulate and self._game_active:
             self._trigger_ocr_if_needed(event.playlist_id, reason="final_rich_presence")
 
@@ -386,19 +418,17 @@ class TrackerController(QObject):
         self._ocr_scheduled_match_id = None
 
     def _trigger_ocr_if_needed(self, playlist_id: int, *, reason: str) -> None:
-        if not self._game_active or self._simulate:
+        if not self._config.scoreboard_ocr_enabled or not self._game_active or self._simulate:
+            return
+        now = time.monotonic()
+        if now - self._last_ocr_trigger_monotonic < 3.0:
             return
         snap = self._session.get_snapshot()
-        if not snap.matches:
+        if not self._match_needs_ocr_confirmation(snap, playlist_id):
             return
         latest = snap.matches[-1]
-        if latest.playlist_id != playlist_id:
-            return
-        if not latest.is_pending and (latest.result != "W" or latest.is_mvp):
-            return
         player_name = self._config.local_player_name.strip()
         if not player_name:
-            get_logger().info("[ScoreboardOCR] Omitido (%s): local_player_name vacío", reason)
             return
         pl_stats = snap.playlists.get(playlist_id)
         expected_mmr = (
@@ -406,22 +436,22 @@ class TrackerController(QObject):
             if latest.mmr_before is not None
             else (pl_stats.current_mmr if pl_stats is not None else None)
         )
-        self._scoreboard_ocr.trigger_capture(
+        if self._scoreboard_ocr.trigger_capture(
             playlist_id=playlist_id,
             player_name=player_name,
             expected_mmr=expected_mmr,
             expected_result=latest.result,
             reason=reason,
-        )
+        ):
+            self._last_ocr_trigger_monotonic = now
 
     def _schedule_scoreboard_ocr(self, snapshot: SessionSnapshot) -> None:
-        """Schedule post-match scoreboard OCR at +5.5s, +8.8s, and +12.5s."""
-        if not snapshot.matches:
+        """Schedule at most 2 lean post-match scoreboard confirmation checks (+11.5s, +16.0s)."""
+        if not self._config.scoreboard_ocr_enabled or not snapshot.matches:
             return
         last = snapshot.matches[-1]
-        if not last.is_pending and (last.result != "W" or last.is_mvp):
+        if not self._match_needs_ocr_confirmation(snapshot, last.playlist_id):
             return
-        # Do NOT reset timers when a deduplicated second MatchEnded arrives for the same match.
         if last.id is not None and self._ocr_scheduled_match_id == last.id and self._ocr_timers:
             return
 
@@ -429,9 +459,9 @@ class TrackerController(QObject):
         self._ocr_scheduled_match_id = last.id
         target_pid = last.playlist_id
 
-        # Post-match scoreboard window (+6s, +10s, +14s, +18s) PLUS gentle menu checks
-        # (+28s, +42s, +58s) in case the user left early and opened Play -> Competitive in Main Menu.
-        for delay_ms in (6000, 10000, 14000, 18000, 28000, 42000, 58000):
+        # Post-XP/Blueprint scoreboard window (+12.0s, +16.0s, +20.5s).
+        # Stops immediately on first confirmation OR if player already left to Main Menu/Queue.
+        for delay_ms in (12000, 16000, 20500):
             timer = QTimer(self)
             timer.setSingleShot(True)
 
@@ -443,33 +473,11 @@ class TrackerController(QObject):
                 if t in self._ocr_timers:
                     self._ocr_timers.remove(t)
                 t.deleteLater()
-                # Skip late menu checks if a new match has already started.
-                if d_ms >= 20000 and self._session.get_snapshot().in_match:
-                    return
-                self._trigger_ocr_if_needed(pid, reason=f"timer_{d_ms}ms")
+                self._trigger_ocr_if_needed(pid, reason=f"post_match_{d_ms}ms")
 
             timer.timeout.connect(_attempt)
             self._ocr_timers.append(timer)
             timer.start(delay_ms)
-
-    def _on_sync_mmr_now(self) -> None:
-        """Manual 1-click OCR sync from tray menu (works on scoreboard, TAB, or Competitive menu)."""
-        snap = self._session.get_snapshot()
-        pid = snap.active_playlist_id
-        player_name = self._config.local_player_name.strip()
-        if not player_name:
-            self._tray.show_message("RocketStats", "Configura tu nombre de jugador primero.")
-            return
-        pl_stats = snap.playlists.get(pid)
-        expected_mmr = pl_stats.current_mmr if pl_stats is not None else None
-        expected_result = snap.matches[-1].result if (snap.matches and snap.matches[-1].is_pending) else None
-        self._scoreboard_ocr.trigger_capture(
-            playlist_id=pid,
-            player_name=player_name,
-            expected_mmr=expected_mmr,
-            expected_result=expected_result,
-            reason="manual_tray",
-        )
 
     def _on_scoreboard_ocr_completed(
         self, playlist_id: int, result: ScoreboardOcrResult
@@ -478,7 +486,7 @@ class TrackerController(QObject):
             self._session.mark_latest_match_mvp(playlist_id, True)
         if result.mmr is not None:
             print(
-                f"[ScoreboardOCR] MMR sincronizado al finalizar partido (PL {playlist_id}): "
+                f"[ScoreboardOCR] MMR confirmado en marcador (PL {playlist_id}): "
                 f"{result.mmr} (delta={result.delta}, mvp={result.is_mvp})",
                 flush=True,
             )
@@ -502,6 +510,7 @@ class TrackerController(QObject):
             locked=self._overlay.is_locked,
             auto_hide=self._config.auto_hide_in_match,
             autostart_enabled=self._config.start_with_windows,
+            scoreboard_ocr_enabled=self._config.scoreboard_ocr_enabled,
             auto_detect_playlist=self._config.auto_detect_playlist,
             active_playlist_id=snapshot.active_playlist_id,
             can_restore_previous=snapshot.can_restore_previous,
@@ -524,12 +533,20 @@ class TrackerController(QObject):
         pos = self._overlay.pos()
         self._config.window_x = pos.x()
         self._config.window_y = pos.y()
+        self._config.ui_scale = clamp_ui_scale(self._overlay.ui_scale)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
 
     def set_auto_hide(self, enabled: bool) -> None:
         self._config.auto_hide_in_match = enabled
         self._overlay.set_auto_hide(enabled)
+        self._persist_config()
+        self._sync_tray(self._session.get_snapshot())
+
+    def set_scoreboard_ocr_enabled(self, enabled: bool) -> None:
+        self._config.scoreboard_ocr_enabled = enabled
+        if not enabled:
+            self._cancel_ocr_timers()
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
 
@@ -566,6 +583,10 @@ class TrackerController(QObject):
     def _on_position_changed(self, x: int, y: int) -> None:
         self._config.window_x = x
         self._config.window_y = y
+        self._persist_config()
+
+    def _on_scale_changed(self, scale: float) -> None:
+        self._config.ui_scale = clamp_ui_scale(scale)
         self._persist_config()
 
     def _on_auto_playlist_selected(self) -> None:
@@ -775,6 +796,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Ruta personalizada a la base de datos SQLite.",
     )
+    parser.add_argument(
+        "--test-ocr",
+        type=Path,
+        default=None,
+        help="Ejecuta el OCR post-partido sobre una captura PNG/JPG e imprime todas las líneas detectadas.",
+    )
     return parser
 
 
@@ -785,6 +812,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.player_name is not None:
         config.local_player_name = args.player_name.strip()
         save_config(config, args.config)
+
+    if args.test_ocr is not None:
+        player = config.local_player_name.strip() or "AlexBalastegui"
+        lines, result, elapsed_ms = test_ocr_on_image(
+            args.test_ocr,
+            player_name=player,
+        )
+        print(
+            format_ocr_debug_report(
+                lines,
+                result,
+                reason="cli_test_ocr",
+                playlist_id=config.default_playlist_id,
+                player_name=player,
+                expected_mmr=None,
+                expected_result=None,
+                elapsed_ms=elapsed_ms,
+            ),
+            flush=True,
+        )
+        return 0
 
     if args.setup_stats_api:
         _path, _created, message = ensure_stats_api_ini(
