@@ -238,6 +238,52 @@ def _is_plausible_mmr(
     return True
 
 
+# Rocket League's custom slashed-zero font causes Windows OCR to read '0' as '@', 'Ü', 'O', etc.
+_OCR_DIGIT_LOOKALIKES: dict[str, str] = {
+    "@": "0",
+    "O": "0",
+    "o": "0",
+    "Q": "0",
+    "Ø": "0",
+    "ø": "0",
+    "Ü": "0",
+    "ü": "0",
+    "Ö": "0",
+    "ö": "0",
+    "°": "0",
+    "l": "1",
+    "I": "1",
+}
+_OCR_MMR_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([0-9@OoQØøÜüÖö°lI]{3,4})(?![A-Za-z0-9])")
+_OCR_DELTA_TOKEN_RE = re.compile(
+    r"(?P<sign>[+\-\u2212\u2013\u2014]\s*)(?P<num>[0-9@OoQØøÜüÖö°lI]{1,2})(?![A-Za-z0-9])"
+)
+
+
+def _normalize_ocr_numeric_tokens(text: str) -> str:
+    """Repair Rocket League's slashed-zero OCR glyphs (e.g. '14@7' -> '1407', '141Ü' -> '1410').
+
+    Only repairs tokens that already contain real ASCII digits so normal words are never altered.
+    """
+    def _fix_mmr(match: re.Match[str]) -> str:
+        tok = match.group(1)
+        real_digits = sum(ch.isdigit() for ch in tok)
+        if real_digits < 2:
+            return tok
+        return "".join(_OCR_DIGIT_LOOKALIKES.get(ch, ch) for ch in tok)
+
+    def _fix_delta(match: re.Match[str]) -> str:
+        sign = match.group("sign")
+        num = match.group("num")
+        if sum(ch.isdigit() for ch in num) < 1:
+            return match.group(0)
+        fixed = "".join(_OCR_DIGIT_LOOKALIKES.get(ch, ch) for ch in num)
+        return f"{sign}{fixed}"
+
+    repaired = _OCR_DELTA_TOKEN_RE.sub(_fix_delta, text)
+    return _OCR_MMR_TOKEN_RE.sub(_fix_mmr, repaired)
+
+
 def _extract_mmr_from_text(
     text: str,
     *,
@@ -248,7 +294,9 @@ def _extract_mmr_from_text(
     if not text.strip():
         return None, None
 
-    m_full = _MMR_WITH_DELTA_RE.search(text)
+    cleaned = _normalize_ocr_numeric_tokens(text)
+
+    m_full = _MMR_WITH_DELTA_RE.search(cleaned)
     if m_full:
         cand_delta = _normalize_delta_text(m_full.group("delta"))
         cand_mmr = int(m_full.group("mmr"))
@@ -256,7 +304,7 @@ def _extract_mmr_from_text(
             return cand_mmr, cand_delta
 
     # Pick the rightmost plausible 3-4 digit number in the prefix (closest to player name).
-    for m_only in reversed(list(_MMR_ONLY_RE.finditer(text))):
+    for m_only in reversed(list(_MMR_ONLY_RE.finditer(cleaned))):
         cand_mmr = int(m_only.group("mmr"))
         if _is_plausible_mmr(cand_mmr, None, expected_mmr, expected_result):
             return cand_mmr, None
@@ -327,7 +375,7 @@ def parse_scoreboard_ocr_lines(
                 break
     elif delta_val is None:
         for ln in left_lines:
-            md = _STANDALONE_DELTA_RE.match(ln.text)
+            md = _STANDALONE_DELTA_RE.match(_normalize_ocr_numeric_tokens(ln.text))
             if md:
                 cand_d = _normalize_delta_text(md.group("delta"))
                 if _is_plausible_mmr(mmr_val, cand_d, expected_mmr, expected_result):

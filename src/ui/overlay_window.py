@@ -403,6 +403,7 @@ class OverlayWindow(QWidget):
         self._max_recent_matches = max_recent_matches
         self._game_active = True
         self._drag_offset: QPoint | None = None
+        self._preferred_pos = QPoint(x, y)
         self._last_snapshot: SessionSnapshot | None = None
         self._playlist_buttons: dict[int, QPushButton] = {}
 
@@ -770,7 +771,27 @@ class OverlayWindow(QWidget):
         self._card.updateGeometry()
         self._root_layout.activate()
         self.adjustSize()
+        self._ensure_within_screen_bounds()
         self._position_resize_grip()
+
+    def _ensure_within_screen_bounds(self) -> None:
+        """Keep expanded/scaled overlay inside screen edges without losing preferred anchor."""
+        screen = self.screen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        margin = 4
+        target_x = self._preferred_pos.x()
+        target_y = self._preferred_pos.y()
+        w = max(self.width(), self.sizeHint().width())
+        h = max(self.height(), self.sizeHint().height())
+
+        max_x = max(geo.left() + margin, geo.right() - w - margin)
+        max_y = max(geo.top() + margin, geo.bottom() - h - margin)
+        clamped_x = max(geo.left() + margin, min(target_x, max_x))
+        clamped_y = max(geo.top() + margin, min(target_y, max_y))
+        if self.x() != clamped_x or self.y() != clamped_y:
+            self.move(clamped_x, clamped_y)
 
     def _sync_footer_visibility(self) -> None:
         show_restore = bool(
@@ -816,6 +837,7 @@ class OverlayWindow(QWidget):
         )
 
         self.adjustSize()
+        self._ensure_within_screen_bounds()
         self._apply_visibility()
 
     def _render_compact_html(self, pl: PlaylistSessionStats) -> str:
@@ -1013,6 +1035,7 @@ class OverlayWindow(QWidget):
             self._drag_offset = None
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             pos = self.pos()
+            self._preferred_pos = QPoint(pos.x(), pos.y())
             self.position_changed.emit(pos.x(), pos.y())
             event.accept()
             return

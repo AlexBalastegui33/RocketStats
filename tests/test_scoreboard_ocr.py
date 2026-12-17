@@ -138,3 +138,37 @@ def test_spanish_scoreboard_and_main_menu_early_exit() -> None:
     ]
     assert is_main_menu_or_searching(searching_lines) is True
     assert parse_scoreboard_ocr_lines(searching_lines, player_name="AlexBalastegui") is None
+
+
+def test_parse_slashed_zero_ocr_lookalikes_from_real_match() -> None:
+    """Reproduces 11:58 real match where RL's slashed '0' was read as '@' ('14@7') and 'Ü' ('141Ü')."""
+    lines = [
+        OcrLine(x=407.0, y=75.0, h=24.0, text="WINNER"),
+        OcrLine(x=321.0, y=117.0, h=43.0, text="S BLUE"),
+        OcrLine(x=958.0, y=144.0, h=17.0, text="SCORE"),
+        OcrLine(x=881.0, y=188.0, h=44.0, text="@ 683"),
+        OcrLine(x=107.0, y=204.0, h=23.0, text="+11 14@7.i. [ESTA] AlexBalastegui"),
+        OcrLine(x=490.0, y=260.0, h=30.0, text="[AAL] aliyo"),
+        OcrLine(x=108.0, y=280.0, h=23.0, text="+17 141Ü"),
+    ]
+    res = parse_scoreboard_ocr_lines(
+        lines,
+        player_name="AlexBalastegui",
+        expected_mmr=1396,
+        expected_result="W",
+    )
+    assert res is not None
+    assert res.mmr == 1407
+    assert res.delta == 11
+    assert res.is_mvp is True
+
+    # Also verify '141Ü' repairs cleanly to 1410 for another player row
+    res_teammate = parse_scoreboard_ocr_lines(
+        lines,
+        player_name="aliyo",
+        expected_mmr=1393,
+        expected_result="W",
+    )
+    assert res_teammate is not None
+    assert res_teammate.mmr == 1410
+    assert res_teammate.delta == 17
