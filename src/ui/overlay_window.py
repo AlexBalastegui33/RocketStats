@@ -383,6 +383,7 @@ class OverlayWindow(QWidget):
     playlist_selected = Signal(int)
 
     SCALE_STEP = 0.05
+    BASE_WIDTH = 432
 
     def __init__(
         self,
@@ -449,8 +450,12 @@ class OverlayWindow(QWidget):
 
         self._pill_label = QLabel(self._card)
         self._pill_label.setTextFormat(Qt.TextFormat.RichText)
+        self._pill_label.setWordWrap(True)
+        self._pill_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
         self._pill_row.addWidget(self._pill_label)
-        self._pill_row.addStretch(1)
 
         self._card_layout.addLayout(self._pill_row)
 
@@ -466,23 +471,36 @@ class OverlayWindow(QWidget):
         divider.setStyleSheet("background-color: rgba(255, 255, 255, 24); max-height: 1px;")
         self._exp_layout.addWidget(divider)
 
-        # Summary meta row + playlist pills
+        # Summary meta row + playlist pills (summary wraps downward inside fixed width)
         self._meta_row = QHBoxLayout()
         self._meta_row.setContentsMargins(0, 0, 0, 0)
         self._meta_row.setSpacing(8)
 
         self._summary_label = QLabel(self._expanded_panel)
         self._summary_label.setTextFormat(Qt.TextFormat.RichText)
-        self._meta_row.addWidget(self._summary_label)
-        self._meta_row.addStretch(1)
+        self._summary_label.setWordWrap(True)
+        self._summary_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        self._meta_row.addWidget(self._summary_label, 1)
 
+        self._playlist_btn_bar = QWidget(self._expanded_panel)
+        self._playlist_btn_layout = QHBoxLayout(self._playlist_btn_bar)
+        self._playlist_btn_layout.setContentsMargins(0, 0, 0, 0)
+        self._playlist_btn_layout.setSpacing(4)
         for pid in (11, 13, 10):
             info = PLAYLISTS[pid]
-            btn = QPushButton(info.short_name, self._expanded_panel)
+            btn = QPushButton(info.short_name, self._playlist_btn_bar)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _checked=False, p=pid: self.playlist_selected.emit(p))
             self._playlist_buttons[pid] = btn
-            self._meta_row.addWidget(btn)
+            self._playlist_btn_layout.addWidget(btn)
+        self._meta_row.addWidget(
+            self._playlist_btn_bar,
+            0,
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
+        )
 
         self._exp_layout.addLayout(self._meta_row)
 
@@ -496,6 +514,7 @@ class OverlayWindow(QWidget):
 
         self._matches_list_label = QLabel(self._expanded_panel)
         self._matches_list_label.setTextFormat(Qt.TextFormat.RichText)
+        self._matches_list_label.setWordWrap(True)
         self._matches_list_label.setStyleSheet("line-height: 135%;")
         self._exp_layout.addWidget(self._matches_list_label)
 
@@ -654,6 +673,11 @@ class OverlayWindow(QWidget):
         pad_v = self._px(1, minimum=1)
         pad_h = self._px(6, minimum=3)
 
+        # Fixed horizontal width locked strictly to the user's F9 scale:
+        # all extra content (F8 panel, F9/F10 footer, MVP/pending text) grows vertically downward.
+        fixed_w = self._px(self.BASE_WIDTH, minimum=280)
+        self._card.setFixedWidth(fixed_w)
+
         # Scaled layouts
         self._card_layout.setContentsMargins(
             self._px(14, minimum=8),
@@ -663,6 +687,7 @@ class OverlayWindow(QWidget):
         )
         self._card_layout.setSpacing(self._px(8, minimum=4))
         self._pill_row.setSpacing(self._px(6, minimum=3))
+        self._playlist_btn_layout.setSpacing(self._px(4, minimum=2))
         self._footer_layout.setContentsMargins(
             0,
             self._px(2, minimum=1),

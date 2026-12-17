@@ -251,6 +251,42 @@ def test_f9_and_f10_footer_appears_below_without_widening_overlay(qapp: QApplica
     assert overlay._unlock_bar.isHidden() is False
     assert unlocked_size.width() == locked_size.width()
     assert unlocked_size.height() > locked_size.height()
+
+    # Expand (F8) with long pending/MVP summary -> STILL exact same fixed width (grows ONLY downward!)
+    pl_rich = PlaylistSessionStats(
+        playlist_id=11,
+        short_name="2v2",
+        display_name="Ranked 2v2",
+        start_mmr=1438,
+        current_mmr=1396,
+        wins=1,
+        losses=3,
+        mvps=1,
+        streak_type="W",
+        streak_count=1,
+        mmr_history=[1438, 1396],
+        pending_matches=1,
+        estimated_mmr=1406,
+        estimated_net_delta=-32,
+    )
+    snap_rich = SessionSnapshot(
+        session_id=2,
+        started_at=datetime.now(timezone.utc),
+        last_activity_at=datetime.now(timezone.utc),
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=4,
+        playlists={11: pl_rich},
+        matches=[],
+        can_restore_previous=False,
+        total_mvps=1,
+    )
+    overlay.set_locked(True)
+    overlay.set_expanded(True)
+    overlay.update_snapshot(snap_rich)
+    expanded_size = overlay.sizeHint()
+    assert expanded_size.width() == locked_size.width()
+    assert expanded_size.height() > locked_size.height()
     overlay.close()
 
     # Verify sparkline per-segment colors: ascending=green, descending=red, flat=slate
