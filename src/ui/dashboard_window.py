@@ -61,6 +61,7 @@ from src.rank_thresholds import (
     resolve_rank_icon_path,
     tier_name,
 )
+from src.system.update_checker import get_installed_version
 from src.ui.tray import create_tray_icon
 
 # Restrained minimalist dark palette
@@ -877,9 +878,22 @@ class DashboardWindow(QMainWindow):
 
         brand_box = QVBoxLayout()
         brand_box.setSpacing(1)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+
         self._title_lbl = QLabel("RocketStats", central)
         self._title_lbl.setObjectName("appTitle")
-        brand_box.addWidget(self._title_lbl)
+        title_row.addWidget(self._title_lbl)
+
+        ver_tag = get_installed_version()
+        if not ver_tag.lower().startswith("v"):
+            ver_tag = f"v{ver_tag}"
+        self._version_lbl = QLabel(ver_tag, central)
+        self._version_lbl.setObjectName("versionBadge")
+        title_row.addWidget(self._version_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        brand_box.addLayout(title_row)
 
         subtitle_txt = (
             f"Historial de {self._player_name}"
@@ -1119,6 +1133,17 @@ class DashboardWindow(QMainWindow):
                 font-size: 16pt;
                 font-weight: 700;
                 color: {TEXT_PRIMARY};
+            }}
+            QLabel#versionBadge {{
+                font-family: "Cascadia Mono";
+                font-size: 7.8pt;
+                font-weight: 600;
+                color: {TEXT_MUTED};
+                background-color: rgba(255, 255, 255, 0.035);
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 5px;
+                padding: 1px 6px;
+                margin-top: 3px;
             }}
             QLabel#sectionTitle {{
                 font-size: 10.5pt;

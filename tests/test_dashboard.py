@@ -156,6 +156,7 @@ def test_dashboard_window_renders_filters_by_calendar_day_and_switches_playlist(
     db = _seed_sample_db(now)
     try:
         win = DashboardWindow(db, initial_playlist_id=11, player_name="AlexBalastegui")
+        assert win._version_lbl.text().startswith("v")
         assert win._hero_mmr_lbl.text() == "1391"
         assert win._table.rowCount() == 4
         assert win._calendar.minimumWidth() == win._calendar.maximumWidth() == 400
