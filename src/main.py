@@ -76,7 +76,7 @@ class SessionQtBridge(QObject):
 class TrackerController(QObject):
     """Coordinates ultra-low-resource sleep mode, RL detection, hotkeys, workers, and UI."""
 
-    _update_check_finished = Signal(object, str)  # (UpdateCheckResult | None, error_msg)
+    _update_check_finished = Signal(object, str, bool)  # (UpdateCheckResult | None, error_msg, silent)
 
     def __init__(
         self,
@@ -203,6 +203,9 @@ class TrackerController(QObject):
 
         if open_dashboard_on_start:
             self.open_dashboard()
+
+        if not self._simulate:
+            QTimer.singleShot(4000, self._check_updates_silently)
 
         if self._simulate:
             self._enter_active_mode(start_fresh_session=True, reset_to_compact=not force_expanded)
@@ -1132,44 +1135,61 @@ class TrackerController(QObject):
         title = "Stats API activada" if changed else "Stats API de Rocket League"
         QMessageBox.information(None, title, msg)
 
+    def _check_updates_silently(self) -> None:
+        """Automatically check GitHub Releases once shortly after startup without noise."""
+        self._start_update_check(silent=True)
+
     def _on_check_updates_gui(self) -> None:
+        self._start_update_check(silent=False)
+
+    def _start_update_check(self, *, silent: bool) -> None:
         if self._checking_updates:
             return
         self._checking_updates = True
-        self._tray.show_message("RocketStats", "Comprobando actualizaciones en GitHub...")
+        if not silent:
+            self._tray.show_message("RocketStats", "Comprobando actualizaciones en GitHub...")
 
         def _worker() -> None:
             try:
                 result = check_for_updates()
-                self._update_check_finished.emit(result, "")
+                self._update_check_finished.emit(result, "", silent)
             except Exception as exc:
-                self._update_check_finished.emit(None, str(exc))
+                self._update_check_finished.emit(None, str(exc), silent)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_update_check_finished(
-        self, result: UpdateCheckResult | None, error_msg: str
+        self, result: UpdateCheckResult | None, error_msg: str, silent: bool
     ) -> None:
         self._checking_updates = False
         if error_msg or result is None:
-            QMessageBox.warning(
-                None,
-                "Comprobar actualizaciones",
-                f"No se pudo comprobar actualizaciones:\n{error_msg or 'Error desconocido'}",
-            )
+            if not silent:
+                QMessageBox.warning(
+                    None,
+                    "Comprobar actualizaciones",
+                    f"No se pudo comprobar actualizaciones:\n{error_msg or 'Error desconocido'}",
+                )
+            else:
+                get_logger().info("[Updates] Comprobación automática omitida: %s", error_msg)
             return
 
         if not result.update_available:
-            QMessageBox.information(
-                None,
-                "RocketStats actualizado",
-                f"Ya tienes la última versión instalada ({result.current_version}).",
-            )
+            if not silent:
+                QMessageBox.information(
+                    None,
+                    "RocketStats actualizado",
+                    f"Ya tienes la última versión instalada ({result.current_version}).",
+                )
             return
 
-        local_installer = find_local_installer()
+        app_dir = (
+            self._config_path.parent
+            if self._config_path is not None
+            else default_app_data_dir()
+        )
+        local_installer = find_local_installer(app_dir, include_downloads=True)
         action_hint = (
-            "¿Quieres abrir RocketStatsInstaller.exe ahora para actualizar?"
+            "¿Quieres ejecutar RocketStatsInstaller.exe ahora para actualizar automáticamente?"
             if local_installer is not None
             else "¿Quieres abrir la descarga de RocketStatsInstaller.exe en el navegador?"
         )
@@ -1191,7 +1211,15 @@ class TrackerController(QObject):
 
         if local_installer is not None:
             try:
-                subprocess.Popen([str(local_installer)], cwd=str(local_installer.parent))
+                subprocess.Popen(
+                    [
+                        str(local_installer),
+                        "--auto-update",
+                        "--install-dir",
+                        str(app_dir),
+                    ],
+                    cwd=str(local_installer.parent),
+                )
                 return
             except OSError:
                 pass

@@ -183,3 +183,15 @@ def test_update_checker_version_comparison_and_local_installer(tmp_path: Path) -
     installer_exe = app_dir / "RocketStatsInstaller.exe"
     installer_exe.write_bytes(b"")
     assert find_local_installer(app_dir) == installer_exe
+
+
+def test_installer_cli_args_support_auto_update_and_install_dir() -> None:
+    from installer.installer_gui import parse_installer_args
+
+    default_args = parse_installer_args([])
+    assert default_args.auto_update is False
+    assert default_args.install_dir is None
+
+    auto_args = parse_installer_args(["--auto-update", "--install-dir", r"C:\Apps\RocketStats"])
+    assert auto_args.auto_update is True
+    assert auto_args.install_dir == r"C:\Apps\RocketStats"

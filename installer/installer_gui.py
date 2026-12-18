@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,7 +52,13 @@ def _format_size(num_bytes: int) -> str:
 class RocketStatsInstallerApp:
     """Portable Installer + Updater GUI (100% self-contained inside chosen folder)."""
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        initial_install_dir: str | None = None,
+        auto_update: bool = False,
+    ) -> None:
         self.root = root
         self.root.title("RocketStats — Instalador / Actualizador Portátil")
         self.root.geometry("540x430")
@@ -61,8 +69,15 @@ class RocketStatsInstallerApp:
         self._busy = False
         self._cancel_event = threading.Event()
         self._show_token_row = False
+        self._auto_update = bool(auto_update)
+        self._auto_update_triggered = False
 
-        self._install_dir_var = tk.StringVar(value=str(default_portable_install_dir()))
+        default_dir = (
+            initial_install_dir.strip()
+            if initial_install_dir and initial_install_dir.strip()
+            else str(default_portable_install_dir())
+        )
+        self._install_dir_var = tk.StringVar(value=default_dir)
         self._token_var = tk.StringVar(value="")
         self._launch_after_var = tk.BooleanVar(value=True)
         self._force_full_var = tk.BooleanVar(value=False)
@@ -413,6 +428,9 @@ class RocketStatsInstallerApp:
                 fg=TEXT_PRIMARY,
             )
         self._refresh_local_status()
+        if self._auto_update and not self._auto_update_triggered:
+            self._auto_update_triggered = True
+            self.root.after(150, self._start_install_or_update)
 
     def _on_release_error(self, message: str) -> None:
         self._release = None
@@ -491,6 +509,19 @@ class RocketStatsInstallerApp:
                     release_tag=release.tag_name,
                     runtime_version=release.runtime_version,
                 )
+                # Keep a local copy of this installer inside the portable folder so future
+                # one-click auto-updates from RocketStats.exe always find it locally.
+                if getattr(sys, "frozen", False):
+                    try:
+                        running_exe = Path(sys.executable).resolve()
+                        target_installer = (install_dir / "RocketStatsInstaller.exe").resolve()
+                        if (
+                            running_exe.name.lower() == "rocketstatsinstaller.exe"
+                            and running_exe != target_installer
+                        ):
+                            shutil.copy2(running_exe, target_installer)
+                    except OSError:
+                        pass
                 self.root.after(
                     0,
                     lambda r=release, p=plan, d=install_dir: self._on_install_success(r, p, d),
@@ -545,9 +576,32 @@ class RocketStatsInstallerApp:
         messagebox.showerror("Error — RocketStats", message)
 
 
-def main() -> int:
+def parse_installer_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="RocketStats Portable Installer / Auto-Updater",
+    )
+    parser.add_argument(
+        "--install-dir",
+        type=str,
+        default=None,
+        help="Target RocketStats portable folder path.",
+    )
+    parser.add_argument(
+        "--auto-update",
+        action="store_true",
+        help="Start updating immediately once the latest GitHub release is fetched.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_installer_args(argv)
     root = tk.Tk()
-    RocketStatsInstallerApp(root)
+    RocketStatsInstallerApp(
+        root,
+        initial_install_dir=args.install_dir,
+        auto_update=args.auto_update,
+    )
     root.mainloop()
     return 0
 

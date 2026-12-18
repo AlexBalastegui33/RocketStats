@@ -70,13 +70,20 @@ def get_installed_version(app_dir: Path | None = None) -> str:
     return f"v{__version__}"
 
 
-def find_local_installer(app_dir: Path | None = None) -> Path | None:
-    """Locate RocketStatsInstaller.exe next to the app (or its parent folder) if present."""
+def find_local_installer(
+    app_dir: Path | None = None,
+    *,
+    include_downloads: bool = False,
+) -> Path | None:
+    """Locate RocketStatsInstaller.exe next to the app (or optionally in Downloads)."""
     base = app_dir if app_dir is not None else default_app_data_dir()
-    for candidate in (
+    candidates: list[Path] = [
         base / "RocketStatsInstaller.exe",
         base.parent / "RocketStatsInstaller.exe",
-    ):
+    ]
+    if include_downloads:
+        candidates.append(Path.home() / "Downloads" / "RocketStatsInstaller.exe")
+    for candidate in candidates:
         if candidate.is_file():
             return candidate
     return None
