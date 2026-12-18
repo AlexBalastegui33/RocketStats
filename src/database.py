@@ -524,6 +524,65 @@ class TrackerDatabase:
                 )
             return result
 
+    def get_all_matches(self, playlist_id: int | None = None) -> list[MatchRecord]:
+        """Return all recorded matches chronologically across all sessions."""
+        with self._lock:
+            sql = """
+                SELECT
+                    id,
+                    session_id,
+                    sequence_number,
+                    playlist_id,
+                    result,
+                    score_for,
+                    score_against,
+                    mmr_before,
+                    mmr_after,
+                    mmr_delta,
+                    status,
+                    match_guid,
+                    is_mvp,
+                    played_at
+                FROM matches
+            """
+            params: list[object] = []
+            if playlist_id is not None:
+                sql += " WHERE playlist_id = ?"
+                params.append(playlist_id)
+            sql += " ORDER BY played_at ASC, id ASC"
+            rows = self._conn.execute(sql, params).fetchall()
+            result: list[MatchRecord] = []
+            for row in rows:
+                match_result: MatchResult = "W" if row["result"] == "W" else "L"
+                match_status: MatchStatus = (
+                    "pending" if row["status"] == "pending" else "reconciled"
+                )
+                result.append(
+                    MatchRecord(
+                        id=int(row["id"]),
+                        session_id=int(row["session_id"]),
+                        sequence_number=int(row["sequence_number"]),
+                        playlist_id=int(row["playlist_id"]),
+                        result=match_result,
+                        score_for=int(row["score_for"]),
+                        score_against=int(row["score_against"]),
+                        mmr_before=(
+                            int(row["mmr_before"]) if row["mmr_before"] is not None else None
+                        ),
+                        mmr_after=(
+                            int(row["mmr_after"]) if row["mmr_after"] is not None else None
+                        ),
+                        mmr_delta=(
+                            int(row["mmr_delta"]) if row["mmr_delta"] is not None else None
+                        ),
+                        status=match_status,
+                        match_guid=row["match_guid"],
+                        is_mvp=bool(row["is_mvp"]),
+                        played_at=_from_iso(row["played_at"]),
+                    )
+                )
+            return result
+
     def get_recent_reconciled_deltas(self, playlist_id: int, limit: int = 5) -> list[int]:
         """Return the most recent single-match reconciled MMR deltas for a playlist across all sessions."""
         with self._lock:

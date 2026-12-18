@@ -56,6 +56,7 @@ from src.system.update_checker import (
 )
 from src.system.window_zorder import OverlayZOrderController
 from src.ui.bridge_dialog import BridgeSettingsDialog
+from src.ui.dashboard_window import DashboardWindow
 from src.ui.hotkeys import GlobalHotkeyManager
 from src.ui.overlay_window import OverlayWindow
 from src.ui.rank_viewer_window import RankViewerWindow
@@ -88,6 +89,7 @@ class TrackerController(QObject):
         debug_log: bool = False,
         force_expanded: bool = False,
         always_show: bool = False,
+        open_dashboard_on_start: bool = False,
     ) -> None:
         super().__init__()
         self._app = app
@@ -186,6 +188,7 @@ class TrackerController(QObject):
         self._api_worker: StatsApiClientWorker | None = None
         self._simulator: SimulatorCollector | None = None
         self._game_watcher: GamePresenceWatcher | None = None
+        self._dashboard: DashboardWindow | None = None
         self._zorder_controller = OverlayZOrderController(
             get_overlay_windows=lambda: [self._overlay, self._rank_overlay],
             is_force_topmost=lambda: not self._overlay.is_locked,
@@ -197,6 +200,9 @@ class TrackerController(QObject):
 
         self._connect_signals()
         self._tray.show()
+
+        if open_dashboard_on_start:
+            self.open_dashboard()
 
         if self._simulate:
             self._enter_active_mode(start_fresh_session=True, reset_to_compact=not force_expanded)
@@ -239,6 +245,7 @@ class TrackerController(QObject):
             self._on_rank_overlay_visibility_rules_changed
         )
 
+        self._tray.open_dashboard_requested.connect(self.open_dashboard)
         self._tray.toggle_expand_requested.connect(self.toggle_expanded)
         self._tray.toggle_lock_requested.connect(self.toggle_locked)
         self._tray.toggle_auto_hide_requested.connect(self.set_auto_hide)
@@ -816,6 +823,8 @@ class TrackerController(QObject):
         self._persist_config()
         if self._api_worker is not None:
             self._api_worker.set_local_player_name(cleaned)
+        if self._dashboard is not None:
+            self._dashboard.set_player_name(cleaned)
         get_logger().info("[Controller] Nombre de usuario detectado automáticamente: %s", cleaned)
 
     def _cancel_ocr_timers(self) -> None:
@@ -912,7 +921,29 @@ class TrackerController(QObject):
     def _on_snapshot_updated(self, snapshot: SessionSnapshot) -> None:
         self._overlay.update_snapshot(snapshot)
         self._rank_overlay.update_snapshot(snapshot)
+        if self._dashboard is not None and self._dashboard.isVisible():
+            self._dashboard.refresh_data()
         self._sync_tray(snapshot)
+
+    def open_dashboard(self) -> None:
+        """Open (or focus) the minimalist dark desktop analytics window."""
+        if self._dashboard is None:
+            initial_pid = (
+                self._db.get_last_played_playlist_id()
+                or self._session.get_snapshot().active_playlist_id
+                or self._config.default_playlist_id
+            )
+            self._dashboard = DashboardWindow(
+                self._db,
+                initial_playlist_id=initial_pid,
+                player_name=self._config.local_player_name,
+            )
+        else:
+            self._dashboard.set_player_name(self._config.local_player_name)
+            self._dashboard.refresh_data()
+        self._dashboard.showNormal()
+        self._dashboard.raise_()
+        self._dashboard.activateWindow()
 
     def _sync_tray(self, snapshot: SessionSnapshot) -> None:
         self._tray.sync_state(
@@ -1212,6 +1243,10 @@ class TrackerController(QObject):
             self._session.on_game_closed()
 
         self._tray.hide()
+        if self._dashboard is not None:
+            self._dashboard.hide()
+            self._dashboard.deleteLater()
+            self._dashboard = None
         self._overlay.close()
         self._rank_overlay.close()
         self._persist_config()
@@ -1242,6 +1277,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--always-show",
         action="store_true",
         help="Mantiene el overlay activo aunque Rocket League no esté abierto.",
+    )
+    parser.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="Abre la ventana de escritorio con el historial y gráficas de MMR al iniciar.",
     )
     parser.add_argument(
         "--setup-stats-api",
@@ -1399,6 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
         debug_log=args.debug_log,
         force_expanded=args.expanded,
         always_show=args.always_show,
+        open_dashboard_on_start=args.dashboard,
     )
 
     def _on_quit() -> None:

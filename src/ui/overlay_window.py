@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.config import MAX_UI_SCALE, MIN_UI_SCALE, clamp_ui_scale
+from src.dashboard_analytics import get_playlist_rank_bands
 from src.models import (
     PLAYLISTS,
     MatchRecord,
@@ -39,6 +40,7 @@ from src.models import (
     SessionSnapshot,
     format_mmr_delta,
 )
+from src.rank_thresholds import rank_tint_rgb
 from src.ui.overlay_controls import OverlayEyeButton
 
 # Palette constants (Modern Dark HUD)
@@ -111,6 +113,7 @@ class MmrSparklineWidget(QWidget):
         self._history: list[int] = []
         self._start_mmr: int | None = None
         self._estimated_mmr: int | None = None
+        self._playlist_id: int = 11
         self._scale: float = 1.0
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.set_scale(1.0)
@@ -129,10 +132,12 @@ class MmrSparklineWidget(QWidget):
         history: list[int],
         start_mmr: int | None,
         estimated_mmr: int | None = None,
+        playlist_id: int = 11,
     ) -> None:
         self._history = list(history)
         self._start_mmr = start_mmr
         self._estimated_mmr = estimated_mmr
+        self._playlist_id = playlist_id
         self.update()
 
     @staticmethod
@@ -210,6 +215,61 @@ class MmrSparklineWidget(QWidget):
 
         step_x = plot.width() / max(1, len(values) - 1)
         points = [QPointF(plot.left() + i * step_x, to_y(float(v))) for i, v in enumerate(values)]
+
+        # Subtle rank-tinted horizontal bands + dashed division guides (matching desktop app)
+        rank_bands = get_playlist_rank_bands(self._playlist_id)
+        visible_bands = [
+            b
+            for b in rank_bands
+            if b.max_mmr >= min_v_plot - 40 and b.min_mmr <= max_v_plot + 40
+        ]
+        if visible_bands:
+            painter.save()
+            painter.setClipRect(plot)
+            for band in visible_bands:
+                r, g, b_col = rank_tint_rgb(band.tier)
+                next_band = next((nb for nb in rank_bands if nb.tier == band.tier + 1), None)
+                band_top_mmr = (
+                    next_band.min_mmr
+                    if next_band is not None
+                    else max(band.max_mmr, int(max_v_plot) + 50)
+                )
+                y_top = max(plot.top(), min(plot.bottom(), to_y(float(band_top_mmr))))
+                y_bot = max(plot.top(), min(plot.bottom(), to_y(float(band.min_mmr))))
+                if y_bot > y_top:
+                    sub_alpha = 20 if (band.tier % 2 == 0) else 13
+                    painter.fillRect(
+                        QRectF(plot.left(), y_top, plot.width(), y_bot - y_top),
+                        QColor(r, g, b_col, sub_alpha),
+                    )
+                    painter.fillRect(
+                        QRectF(plot.left(), y_top, max(1.5, 2.0 * s), y_bot - y_top),
+                        QColor(r, g, b_col, 90),
+                    )
+
+                if band.division_thresholds:
+                    full_band_h = abs(to_y(float(band_top_mmr)) - to_y(float(band.min_mmr)))
+                    if full_band_h / 4.0 >= 10.0 * s:
+                        div_pen = QPen(
+                            QColor(r, g, b_col, 42),
+                            max(0.8, 0.9 * s),
+                            Qt.PenStyle.CustomDashLine,
+                        )
+                        div_pen.setDashPattern([3.0, 5.0])
+                        painter.setPen(div_pen)
+                        for _div_idx, div_mmr in band.division_thresholds:
+                            y_div = to_y(float(div_mmr))
+                            if plot.top() + 2.0 <= y_div <= plot.bottom() - 2.0:
+                                painter.drawLine(
+                                    QPointF(plot.left() + 2.5 * s, y_div),
+                                    QPointF(plot.right(), y_div),
+                                )
+
+                y_line = to_y(float(band.min_mmr))
+                if plot.top() <= y_line <= plot.bottom():
+                    painter.setPen(QPen(QColor(r, g, b_col, 55), max(0.8, 1.0 * s)))
+                    painter.drawLine(QPointF(plot.left(), y_line), QPointF(plot.right(), y_line))
+            painter.restore()
 
         # Dashed baseline at session start MMR
         base_y = to_y(float(baseline))
@@ -1022,7 +1082,12 @@ class OverlayWindow(QWidget):
         self._sync_footer_visibility()
         self._summary_label.setText(self._render_summary_html(pl, snapshot.total_matches))
         self._update_playlist_buttons(snapshot.active_playlist_id)
-        self._sparkline.set_data(pl.mmr_history, pl.start_mmr, pl.estimated_mmr)
+        self._sparkline.set_data(
+            pl.mmr_history,
+            pl.start_mmr,
+            pl.estimated_mmr,
+            playlist_id=snapshot.active_playlist_id,
+        )
         self._matches_list_label.setText(
             self._render_recent_matches_html(snapshot.recent_matches(self._max_recent_matches))
         )

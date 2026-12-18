@@ -55,6 +55,8 @@ def test_fresh_install_and_update_never_touch_user_data(tmp_path: Path) -> None:
         zf.writestr("RocketStats/RocketStats.exe", "EXE_V1")
         zf.writestr("RocketStats/_internal/runtime.dll", "DLL_V1")
         zf.writestr("RocketStats/src/main.py", "VERSION = '1.0.0'\n")
+        zf.writestr("RocketStats/assets/ranks/thresholds.json", '{"11": []}')
+        zf.writestr("RocketStats/assets/ranks/18.png", "PNG_V1")
         zf.writestr("RocketStats/README.md", "# v1\n")
         # Attempted smuggled user data MUST be skipped by updater_core!
         zf.writestr("RocketStats/data/tracker.db", "POISON_DB")
@@ -74,6 +76,8 @@ def test_fresh_install_and_update_never_touch_user_data(tmp_path: Path) -> None:
     assert (install_dir / "RocketStats.exe").read_text() == "EXE_V1"
     assert (install_dir / "_internal" / "runtime.dll").read_text() == "DLL_V1"
     assert (install_dir / "src" / "main.py").read_text() == "VERSION = '1.0.0'\n"
+    assert (install_dir / "assets" / "ranks" / "thresholds.json").read_text() == '{"11": []}'
+    assert (install_dir / "assets" / "ranks" / "18.png").read_text() == "PNG_V1"
     # Fresh install MUST NOT create data/, logs/, or config.json!
     assert not (install_dir / "data").exists()
     assert not (install_dir / "logs").exists()
@@ -97,6 +101,8 @@ def test_fresh_install_and_update_never_touch_user_data(tmp_path: Path) -> None:
     with zipfile.ZipFile(src_zip, "w") as zf:
         zf.writestr("src/main.py", "VERSION = '1.0.1'\n")
         zf.writestr("src/new_feature.py", "X = 42\n")
+        zf.writestr("assets/ranks/thresholds.json", '{"11": [1, 2, 3]}')
+        zf.writestr("assets/ranks/18.png", "PNG_V2")
         zf.writestr("data/tracker.db", "OVERWRITE_ATTEMPT")
         zf.writestr("config.json", "{}")
 
@@ -111,6 +117,8 @@ def test_fresh_install_and_update_never_touch_user_data(tmp_path: Path) -> None:
     # Code updated, runtime untouched, user data 100% preserved!
     assert (install_dir / "src" / "main.py").read_text() == "VERSION = '1.0.1'\n"
     assert (install_dir / "src" / "new_feature.py").exists()
+    assert (install_dir / "assets" / "ranks" / "thresholds.json").read_text() == '{"11": [1, 2, 3]}'
+    assert (install_dir / "assets" / "ranks" / "18.png").read_text() == "PNG_V2"
     assert (install_dir / "RocketStats.exe").read_text() == "EXE_V1"
     assert (install_dir / "data" / "tracker.db").read_text() == "USER_MATCHES_SQLITE"
     assert (install_dir / "logs" / "rocketstats.log").read_text() == "USER_LOGS"

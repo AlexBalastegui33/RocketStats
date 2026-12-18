@@ -49,6 +49,7 @@ def create_tray_icon(*, active: bool = True) -> QIcon:
 class TrackerTray(QObject):
     """System tray controller exposing overlay actions without cluttering screen."""
 
+    open_dashboard_requested = Signal()
     toggle_expand_requested = Signal()
     toggle_lock_requested = Signal()
     toggle_auto_hide_requested = Signal(bool)
@@ -101,6 +102,16 @@ class TrackerTray(QObject):
         self._status_action = QAction(self._menu)
         self._status_action.setEnabled(False)
         self._menu.addAction(self._status_action)
+        self._menu.addSeparator()
+
+        self._dashboard_action = QAction("Abrir Estadísticas (App)", self._menu)
+        bold_font = self._dashboard_action.font()
+        bold_font.setBold(True)
+        self._dashboard_action.setFont(bold_font)
+        self._dashboard_action.triggered.connect(
+            lambda _c: self.open_dashboard_requested.emit()
+        )
+        self._menu.addAction(self._dashboard_action)
         self._menu.addSeparator()
 
         self._expand_action = QAction(f"Expandir / Contraer ({expand_hotkey})", self._menu)
@@ -294,4 +305,4 @@ class TrackerTray(QObject):
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self.toggle_expand_requested.emit()
+            self.open_dashboard_requested.emit()

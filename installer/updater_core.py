@@ -391,6 +391,11 @@ def apply_zip_update(
         if src_folder.is_dir():
             _replace_directory_safely(src_folder, install_dir / "src")
 
+        # Always update `assets/` (rank icons + thresholds.json) when included.
+        assets_folder = extracted_root / "assets"
+        if assets_folder.is_dir():
+            _replace_directory_safely(assets_folder, install_dir / "assets")
+
         # Update README.md if included.
         readme_src = extracted_root / "README.md"
         if readme_src.is_file():

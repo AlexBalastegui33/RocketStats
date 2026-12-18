@@ -64,6 +64,41 @@ class RankProgress:
     progress_ratio: float
 
 
+# Muted, dark-mode-safe RGB accents per Rocket League rank family
+_RANK_FAMILY_RGB: tuple[tuple[int, int, int], ...] = (
+    (148, 163, 184),  # 0: Unranked (neutral slate)
+    (184, 122, 74),   # 1..3: Bronze
+    (166, 180, 198),  # 4..6: Silver
+    (216, 174, 72),   # 7..9: Gold
+    (64, 192, 206),   # 10..12: Platinum
+    (76, 148, 244),   # 13..15: Diamond
+    (168, 108, 242),  # 16..18: Champion
+    (226, 78, 98),    # 19..21: Grand Champion
+    (226, 232, 244),  # 22: Supersonic Legend
+)
+
+
+def rank_tint_rgb(tier: int) -> tuple[int, int, int]:
+    """Return a muted RGB tuple representing the Rocket League rank family."""
+    if tier <= 0:
+        return _RANK_FAMILY_RGB[0]
+    if tier <= 3:
+        return _RANK_FAMILY_RGB[1]
+    if tier <= 6:
+        return _RANK_FAMILY_RGB[2]
+    if tier <= 9:
+        return _RANK_FAMILY_RGB[3]
+    if tier <= 12:
+        return _RANK_FAMILY_RGB[4]
+    if tier <= 15:
+        return _RANK_FAMILY_RGB[5]
+    if tier <= 18:
+        return _RANK_FAMILY_RGB[6]
+    if tier <= 21:
+        return _RANK_FAMILY_RGB[7]
+    return _RANK_FAMILY_RGB[8]
+
+
 def tier_name(tier: int) -> str:
     if 0 <= tier < len(TIER_NAMES):
         return TIER_NAMES[tier]
@@ -99,6 +134,8 @@ def resolve_rank_icon_path(tier: int) -> Path:
 def load_playlist_thresholds() -> dict[int, tuple[tuple[int, int, int, int], ...]]:
     """Load `(tier, div, min_mmr, max_mmr)` tables per playlist from `assets/ranks/thresholds.json`."""
     path = resolve_ranks_asset_dir() / "thresholds.json"
+    if not path.is_file():
+        return {}
     raw = json.loads(path.read_text(encoding="utf-8"))
     roman_to_idx = {r: idx for idx, r in enumerate(DIV_ROMAN)}
     out: dict[int, tuple[tuple[int, int, int, int], ...]] = {}
@@ -132,7 +169,7 @@ def load_playlist_thresholds() -> dict[int, tuple[tuple[int, int, int, int], ...
 
 def _get_rows(playlist_id: int) -> tuple[tuple[int, int, int, int], ...]:
     tables = load_playlist_thresholds()
-    return tables.get(playlist_id) or tables[11]
+    return tables.get(playlist_id) or tables.get(11) or ()
 
 
 def _lookup_entry(playlist_id: int, tier: int, div: int) -> tuple[int, int] | None:
@@ -145,6 +182,8 @@ def _lookup_entry(playlist_id: int, tier: int, div: int) -> tuple[int, int] | No
 def infer_tier_division(playlist_id: int, mmr: int) -> tuple[int, int]:
     """Infer `(tier, division_0based)` from MMR for the given competitive playlist."""
     rows = _get_rows(playlist_id)
+    if not rows:
+        return (RANK_UNRANKED, 0)
     if mmr <= rows[0][2]:
         return (rows[0][0], rows[0][1])
 
