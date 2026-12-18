@@ -1,0 +1,29 @@
+[Unit]
+Description=RocketStats Private PsyNet MMR Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/rocketstats-bridge
+EnvironmentFile=/opt/rocketstats-bridge/.env
+ExecStart=/opt/rocketstats-bridge/rocketstats-bridge -env /opt/rocketstats-bridge/.env
+
+# Reinicio conservador si el proceso muere inesperadamente
+Restart=on-failure
+RestartSec=10
+
+# Cierre ordenado (SIGTERM -> graceful shutdown en Go)
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# Endurecimiento basico del servicio
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/rocketstats-bridge/data
+
+[Install]
+WantedBy=multi-user.target

@@ -10,11 +10,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+from datetime import datetime
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.collectors.log_watcher import LogWatcherWorker
+from src.collectors.mmr_bridge_client import BridgeLookupResult, MmrBridgeWorker
 from src.collectors.scoreboard_ocr import (
     ScoreboardOcrResult,
     ScoreboardOcrWorker,
@@ -25,6 +27,7 @@ from src.collectors.simulator import SimulatorCollector
 from src.collectors.stats_api_client import StatsApiClientWorker
 from src.config import (
     AppConfig,
+    clamp_rank_height_scale,
     clamp_ui_scale,
     default_app_data_dir,
     ensure_stats_api_ini,
@@ -35,6 +38,7 @@ from src.config import (
 from src.database import TrackerDatabase
 from src.diagnostics import get_active_log_path, get_logger, setup_diagnostics
 from src.models import (
+    PLAYLISTS,
     LiveScoreEvent,
     MatchEndedEvent,
     MatchStartedEvent,
@@ -50,8 +54,10 @@ from src.system.update_checker import (
     check_for_updates,
     find_local_installer,
 )
+from src.ui.bridge_dialog import BridgeSettingsDialog
 from src.ui.hotkeys import GlobalHotkeyManager
 from src.ui.overlay_window import OverlayWindow
+from src.ui.rank_viewer_window import RankViewerWindow
 from src.ui.setup_dialog import FirstRunSetupDialog
 from src.ui.tray import TrackerTray
 
@@ -114,8 +120,24 @@ class TrackerController(QObject):
             ui_scale=config.ui_scale,
             locked=config.locked,
             expanded=initial_expanded,
+            user_visible=config.overlay_mmr_visible,
             auto_hide_in_match=config.auto_hide_in_match,
             max_recent_matches=config.max_recent_matches,
+            debug_mode=config.debug_mode or debug_log,
+        )
+
+        self._rank_overlay = RankViewerWindow(
+            x=config.rank_overlay_x,
+            y=config.rank_overlay_y,
+            ui_scale=config.rank_overlay_scale,
+            height_scale=config.rank_overlay_height_scale,
+            locked=config.locked,
+            user_visible=config.overlay_rank_visible,
+            show_on_searching=config.rank_show_on_searching,
+            show_on_post_match=config.rank_show_on_post_match,
+            show_always=config.rank_show_always,
+            auto_hide_in_match=config.auto_hide_in_match,
+            simulate_mode=simulate,
         )
 
         autostart_now = is_autostart_enabled()
@@ -127,6 +149,7 @@ class TrackerController(QObject):
             auto_hide=config.auto_hide_in_match,
             autostart_enabled=autostart_now,
             scoreboard_ocr_enabled=config.scoreboard_ocr_enabled,
+            debug_mode=config.debug_mode or debug_log,
             auto_detect_playlist=config.auto_detect_playlist,
             active_playlist_id=self._session.get_snapshot().active_playlist_id,
             can_restore_previous=self._session.can_restore_previous,
@@ -141,10 +164,22 @@ class TrackerController(QObject):
         self._hotkeys = GlobalHotkeyManager(self)
         self._scoreboard_ocr = ScoreboardOcrWorker(self)
         self._scoreboard_ocr.ocr_completed.connect(self._on_scoreboard_ocr_completed)
-        self._scoreboard_ocr.menu_detected.connect(self._cancel_ocr_timers)
+        self._scoreboard_ocr.menu_detected.connect(self._on_ocr_menu_detected)
         self._ocr_timers: list[QTimer] = []
         self._ocr_scheduled_match_id: int | None = None
         self._last_ocr_trigger_monotonic: float = 0.0
+        self._last_match_destroyed_monotonic: float = 0.0
+
+        self._mmr_bridge = MmrBridgeWorker(self)
+        self._mmr_bridge.mmr_fetched.connect(self._on_bridge_mmr_fetched)
+        self._mmr_bridge.fetch_failed.connect(self._on_bridge_fetch_failed)
+        self._bridge_startup_timer: QTimer | None = None
+        self._bridge_post_match_timer: QTimer | None = None
+        self._bridge_post_match_id: int | None = None
+        self._bridge_post_match_playlist_id: int | None = None
+        self._startup_bridge_fetched: bool = False
+        self._debug_issues: dict[str, str] = {}
+
         self._threads: list[QThread] = []
         self._workers: list[object] = []
         self._api_worker: StatsApiClientWorker | None = None
@@ -161,6 +196,7 @@ class TrackerController(QObject):
         else:
             # Option A: Resident sleep mode until Rocket League launches (0 workers, ~0% CPU).
             self._overlay.set_game_active(False)
+            self._rank_overlay.set_game_active(False)
             self._tray.set_game_active(False)
             self._game_watcher = GamePresenceWatcher(
                 poll_interval_ms=self._config.game_poll_interval_ms,
@@ -181,17 +217,30 @@ class TrackerController(QObject):
         self._update_check_finished.connect(self._on_update_check_finished)
         self._overlay.position_changed.connect(self._on_position_changed)
         self._overlay.scale_changed.connect(self._on_scale_changed)
+        self._overlay.visibility_toggled.connect(self._on_mmr_overlay_visibility_toggled)
         self._overlay.playlist_selected.connect(self._on_manual_playlist_selected)
+
+        self._rank_overlay.position_changed.connect(self._on_rank_overlay_position_changed)
+        self._rank_overlay.scale_changed.connect(self._on_rank_overlay_scale_changed)
+        self._rank_overlay.height_scale_changed.connect(
+            self._on_rank_overlay_height_scale_changed
+        )
+        self._rank_overlay.visibility_toggled.connect(self._on_rank_overlay_visibility_toggled)
+        self._rank_overlay.visibility_rules_changed.connect(
+            self._on_rank_overlay_visibility_rules_changed
+        )
 
         self._tray.toggle_expand_requested.connect(self.toggle_expanded)
         self._tray.toggle_lock_requested.connect(self.toggle_locked)
         self._tray.toggle_auto_hide_requested.connect(self.set_auto_hide)
         self._tray.toggle_autostart_requested.connect(self.set_start_with_windows)
         self._tray.toggle_scoreboard_ocr_requested.connect(self.set_scoreboard_ocr_enabled)
+        self._tray.toggle_debug_mode_requested.connect(self.set_debug_mode)
         self._tray.playlist_auto_requested.connect(self._on_auto_playlist_selected)
         self._tray.playlist_selected.connect(self._on_manual_playlist_selected)
         self._tray.restore_session_requested.connect(self.restore_previous_session)
         self._tray.new_session_requested.connect(self.start_new_session)
+        self._tray.configure_bridge_requested.connect(self._on_configure_bridge_gui)
         self._tray.setup_stats_api_requested.connect(self._on_setup_stats_api_gui)
         self._tray.check_updates_requested.connect(self._on_check_updates_gui)
         self._tray.open_data_folder_requested.connect(self._on_open_data_folder)
@@ -233,8 +282,18 @@ class TrackerController(QObject):
         snapshot = self._session.get_snapshot()
         self._overlay.update_snapshot(snapshot)
         self._overlay.set_game_active(True)
+        self._rank_overlay.update_snapshot(snapshot)
+        self._rank_overlay.set_searching(False)
+        self._rank_overlay.set_post_match(False)
+        self._rank_overlay.set_game_active(True)
         self._tray.set_game_active(True, simulate_mode=self._simulate)
         self._sync_tray(snapshot)
+
+        # Fetch live MMR once when Rocket League opens so the overlay displays the
+        # exact MMR of the user's last played playlist right away.
+        if not self._simulate:
+            self._startup_bridge_fetched = False
+            self._schedule_bridge_startup_fetch(delay_ms=1500)
 
     def _enter_sleep_mode(self) -> None:
         if not self._game_active:
@@ -248,6 +307,9 @@ class TrackerController(QObject):
         self._session.on_game_closed()
 
         self._overlay.set_game_active(False)
+        self._rank_overlay.set_searching(False)
+        self._rank_overlay.set_post_match(False)
+        self._rank_overlay.set_game_active(False)
         self._tray.set_game_active(False, simulate_mode=self._simulate)
         self._sync_tray(self._session.get_snapshot())
 
@@ -295,6 +357,10 @@ class TrackerController(QObject):
 
         # 1) Launch.log watcher worker in dedicated QThread
         log_path = self._config.resolve_launch_log_path()
+        if not log_path.exists():
+            self._set_debug_issue("launch_log", f"Launch.log no encontrado: {log_path.name}")
+        else:
+            self._clear_debug_issue("launch_log")
         print(f"[RocketStats] Monitorizando Launch.log: {log_path}", flush=True)
         log_thread = QThread(self)
         log_worker = LogWatcherWorker(log_path, debug_log=self._debug_log)
@@ -305,7 +371,10 @@ class TrackerController(QObject):
         log_worker.match_started.connect(self._handle_match_started)
         log_worker.match_ended.connect(self._handle_match_ended)
         log_worker.training_state_changed.connect(self._handle_training_state)
+        log_worker.searching_state_changed.connect(self._handle_searching_state)
+        log_worker.menu_entered.connect(self._handle_menu_entered)
         log_worker.player_name_detected.connect(self._on_player_name_detected)
+        log_worker.player_id_detected.connect(self._on_player_id_detected)
         log_thread.start()
         self._threads.append(log_thread)
         self._workers.append(log_worker)
@@ -327,6 +396,7 @@ class TrackerController(QObject):
         api_thread.started.connect(api_worker.run)
         api_worker.match_started.connect(self._handle_match_started)
         api_worker.match_ended.connect(self._handle_match_ended)
+        api_worker.match_destroyed.connect(self._handle_match_destroyed)
         api_worker.connection_changed.connect(self._on_stats_api_connection)
         api_thread.start()
         self._threads.append(api_thread)
@@ -335,6 +405,9 @@ class TrackerController(QObject):
 
     def _stop_collectors(self) -> None:
         self._cancel_ocr_timers()
+        self._cancel_bridge_timers()
+        self._startup_bridge_fetched = False
+        self._last_match_destroyed_monotonic = 0.0
         self._api_worker = None
 
         if self._simulator is not None:
@@ -381,6 +454,8 @@ class TrackerController(QObject):
         snapshot = self._session.handle_skill_update(event)
         if not self._match_needs_ocr_confirmation(snapshot, event.playlist_id):
             self._cancel_ocr_timers()
+        if not self._match_needs_mmr_fallback(snapshot, event.playlist_id):
+            self._cancel_bridge_post_match_timer()
 
     def _handle_live_score_update(self, event: LiveScoreEvent) -> None:
         self._session.handle_live_score_update(event)
@@ -391,14 +466,327 @@ class TrackerController(QObject):
     def _handle_training_state(self, in_training: bool) -> None:
         self._session.set_in_training(in_training)
 
+    def _handle_searching_state(self, searching: bool) -> None:
+        self._rank_overlay.set_searching(searching)
+
+    def _handle_menu_entered(self) -> None:
+        self._rank_overlay.set_post_match(False)
+
+    def _handle_match_destroyed(self, match_guid: str) -> None:
+        """Triggered instantaneously by TAStatsAPI when leaving a match/post-game lobby."""
+        self._rank_overlay.set_post_match(False)
+        clean_guid = match_guid.strip()
+        if not clean_guid:
+            return
+        self._last_match_destroyed_monotonic = time.monotonic()
+        get_logger().info(
+            "[Controller] MatchDestroyed (guid=%s) -> saliendo de pantalla post-partido.",
+            clean_guid,
+        )
+        # No scoreboard remains on screen once the match world is destroyed.
+        self._cancel_ocr_timers()
+        if (
+            self._bridge_post_match_timer is not None
+            and self._bridge_post_match_playlist_id is not None
+        ):
+            snap = self._session.get_snapshot()
+            if self._match_needs_mmr_fallback(snap, self._bridge_post_match_playlist_id):
+                if self._bridge_post_match_timer.remainingTime() > 4000:
+                    get_logger().info(
+                        "[MMRBridge] Salida de partido detectada (MatchDestroyed) -> adelantando consulta fallback a 4s."
+                    )
+                    self._start_bridge_post_match_timer(4000)
+
     def _handle_match_started(self, event: MatchStartedEvent) -> None:
         self._cancel_ocr_timers()
+        self._last_match_destroyed_monotonic = 0.0
+        self._rank_overlay.set_searching(False)
+        self._rank_overlay.set_post_match(False)
         self._session.handle_match_started(event)
 
     def _handle_match_ended(self, event: MatchEndedEvent) -> None:
         snapshot = self._session.handle_match_ended(event)
+        just_left_match = (
+            self._last_match_destroyed_monotonic > 0.0
+            and (time.monotonic() - self._last_match_destroyed_monotonic) < 5.0
+        )
+        if not just_left_match:
+            self._rank_overlay.set_post_match(True)
         if not self._simulate and self._game_active:
-            self._schedule_scoreboard_ocr(snapshot)
+            if not just_left_match:
+                self._schedule_scoreboard_ocr(snapshot)
+            self._schedule_bridge_post_match_fallback(
+                snapshot,
+                override_delay_sec=6.0 if just_left_match else None,
+            )
+
+    def _on_player_id_detected(self, platform: str, player_id: str) -> None:
+        clean_plat = platform.strip().lower()
+        clean_id = player_id.strip()
+        if not clean_plat or not clean_id:
+            return
+        self._clear_debug_issue("player_id")
+        self._clear_debug_issue("launch_log")
+        changed = (
+            clean_plat != self._config.local_player_platform
+            or clean_id != self._config.local_player_id
+        )
+        if changed:
+            self._config.local_player_platform = clean_plat
+            self._config.local_player_id = clean_id
+            self._persist_config()
+            get_logger().info(
+                "[Controller] ID de jugador detectado automáticamente: %s|%s",
+                clean_plat,
+                clean_id,
+            )
+        if self._game_active and not self._simulate and not self._startup_bridge_fetched:
+            self._trigger_bridge_startup_fetch()
+
+    # ---- Private Go PsyNet MMR Bridge (startup + delayed post-match fallback) ----
+    @staticmethod
+    def _match_needs_mmr_fallback(snapshot: SessionSnapshot, playlist_id: int) -> bool:
+        """Return True if the latest match in `playlist_id` still has no confirmed MMR."""
+        if not snapshot.matches:
+            return False
+        latest = snapshot.matches[-1]
+        if latest.playlist_id != playlist_id:
+            return False
+        return latest.is_pending or latest.mmr_delta is None
+
+    def _bridge_credentials(self) -> tuple[str, str, str, str] | None:
+        if not self._config.mmr_bridge_enabled:
+            return None
+        base_url = self._config.resolve_mmr_bridge_url()
+        api_key = self._config.resolve_mmr_bridge_api_key()
+        platform = self._config.local_player_platform.strip().lower()
+        player_id = self._config.local_player_id.strip()
+        if not (base_url and api_key and platform and player_id):
+            return None
+        return (base_url, api_key, platform, player_id)
+
+    def _cancel_bridge_startup_timer(self) -> None:
+        if self._bridge_startup_timer is not None:
+            self._bridge_startup_timer.stop()
+            self._bridge_startup_timer.deleteLater()
+            self._bridge_startup_timer = None
+
+    def _cancel_bridge_post_match_timer(self) -> None:
+        if self._bridge_post_match_timer is not None:
+            self._bridge_post_match_timer.stop()
+            self._bridge_post_match_timer.deleteLater()
+            self._bridge_post_match_timer = None
+        self._bridge_post_match_id = None
+        self._bridge_post_match_playlist_id = None
+
+    def _cancel_bridge_timers(self) -> None:
+        self._cancel_bridge_startup_timer()
+        self._cancel_bridge_post_match_timer()
+
+    def _schedule_bridge_startup_fetch(self, *, delay_ms: int = 1500) -> None:
+        if self._startup_bridge_fetched or self._bridge_credentials() is None:
+            return
+        self._cancel_bridge_startup_timer()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._trigger_bridge_startup_fetch)
+        self._bridge_startup_timer = timer
+        timer.start(delay_ms)
+
+    def _set_debug_issue(self, key: str, message: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._debug_issues[key] = f"[{ts}] {message.strip()}"
+        self._overlay.set_debug_issues(list(self._debug_issues.values()))
+
+    def _clear_debug_issue(self, key: str) -> None:
+        if key in self._debug_issues:
+            self._debug_issues.pop(key, None)
+            self._overlay.set_debug_issues(list(self._debug_issues.values()))
+
+    def _trigger_bridge_startup_fetch(self) -> None:
+        self._cancel_bridge_startup_timer()
+        if self._startup_bridge_fetched or not self._game_active or self._simulate:
+            return
+        if self._config.mmr_bridge_enabled:
+            if not self._config.resolve_mmr_bridge_api_key():
+                self._set_debug_issue("bridge", "Bridge MMR sin API Key configurada.")
+                return
+            if not (
+                self._config.local_player_platform.strip()
+                and self._config.local_player_id.strip()
+            ):
+                self._set_debug_issue(
+                    "player_id",
+                    "Esperando detección de Steam/Epic ID en Launch.log...",
+                )
+                return
+        creds = self._bridge_credentials()
+        if creds is None:
+            return
+        base_url, api_key, platform, player_id = creds
+        if self._mmr_bridge.fetch_async(
+            base_url=base_url,
+            api_key=api_key,
+            platform=platform,
+            player_id=player_id,
+            username=self._config.local_player_name,
+            reason="startup",
+        ):
+            self._startup_bridge_fetched = True
+
+    def _schedule_bridge_post_match_fallback(
+        self,
+        snapshot: SessionSnapshot,
+        *,
+        override_delay_sec: float | None = None,
+    ) -> None:
+        """Schedule ONE delayed bridge lookup after match end if logs/API/OCR don't confirm MMR."""
+        if not snapshot.matches or self._bridge_credentials() is None:
+            return
+        last = snapshot.matches[-1]
+        if not self._match_needs_mmr_fallback(snapshot, last.playlist_id):
+            return
+        if (
+            last.id is not None
+            and self._bridge_post_match_id == last.id
+            and self._bridge_post_match_timer is not None
+        ):
+            return
+
+        self._cancel_bridge_post_match_timer()
+        self._bridge_post_match_id = last.id
+        self._bridge_post_match_playlist_id = last.playlist_id
+
+        if override_delay_sec is not None:
+            delay_sec = max(3.0, float(override_delay_sec))
+        else:
+            configured_delay = max(5.0, float(self._config.mmr_bridge_post_match_delay_sec))
+            delay_sec = (
+                configured_delay
+                if self._config.scoreboard_ocr_enabled
+                else min(10.0, configured_delay)
+            )
+        self._start_bridge_post_match_timer(int(delay_sec * 1000))
+
+    def _start_bridge_post_match_timer(self, delay_ms: int) -> None:
+        if self._bridge_post_match_timer is not None:
+            self._bridge_post_match_timer.stop()
+            self._bridge_post_match_timer.deleteLater()
+            self._bridge_post_match_timer = None
+
+        target_pid = self._bridge_post_match_playlist_id
+        if target_pid is None:
+            return
+
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def _fire(pid: int = target_pid) -> None:
+            self._cancel_bridge_post_match_timer()
+            if not self._game_active or self._simulate:
+                return
+            snap = self._session.get_snapshot()
+            if not self._match_needs_mmr_fallback(snap, pid):
+                get_logger().info(
+                    "[MMRBridge] Consulta post-partido omitida (pl=%d ya confirmado por logs/API/OCR).",
+                    pid,
+                )
+                return
+            creds = self._bridge_credentials()
+            if creds is None:
+                return
+            base_url, api_key, platform, player_id = creds
+            self._mmr_bridge.fetch_async(
+                base_url=base_url,
+                api_key=api_key,
+                platform=platform,
+                player_id=player_id,
+                username=self._config.local_player_name,
+                reason=f"post_match:{pid}",
+            )
+
+        timer.timeout.connect(_fire)
+        self._bridge_post_match_timer = timer
+        timer.start(delay_ms)
+
+    def _on_ocr_menu_detected(self) -> None:
+        """Stop OCR when user already left scoreboard; shorten bridge wait if match is still pending."""
+        self._cancel_ocr_timers()
+        if (
+            self._bridge_post_match_timer is not None
+            and self._bridge_post_match_playlist_id is not None
+        ):
+            snap = self._session.get_snapshot()
+            if self._match_needs_mmr_fallback(snap, self._bridge_post_match_playlist_id):
+                if self._bridge_post_match_timer.remainingTime() > 4000:
+                    get_logger().info(
+                        "[MMRBridge] Menú principal detectado con partido pendiente -> adelantando consulta fallback a 4s."
+                    )
+                    self._start_bridge_post_match_timer(4000)
+
+    def _on_bridge_mmr_fetched(self, result: BridgeLookupResult) -> None:
+        self._clear_debug_issue("bridge")
+        if not self._game_active or self._simulate:
+            return
+        if result.reason == "startup":
+            snap = self._session.get_snapshot()
+            applied: list[str] = []
+            for pid in PLAYLISTS:
+                entry = result.playlists.get(pid)
+                if entry is None:
+                    continue
+                if any(m.playlist_id == pid for m in snap.matches):
+                    continue
+                self._session.handle_skill_update(
+                    SkillUpdateEvent(
+                        playlist_id=pid,
+                        mmr=entry.skill_rating,
+                        mu=entry.mu,
+                        sigma=entry.sigma,
+                        tier=entry.tier,
+                        division=entry.division,
+                        source="psynet_bridge_init",
+                    )
+                )
+                applied.append(f"PL{pid}={entry.skill_rating}")
+            if applied:
+                print(
+                    f"[MMRBridge] MMR inicial cargado ({', '.join(applied)}, cached={result.cached})",
+                    flush=True,
+                )
+            return
+
+        if result.reason.startswith("post_match:"):
+            try:
+                target_pid = int(result.reason.split(":", 1)[1])
+            except ValueError:
+                return
+            entry = result.playlists.get(target_pid)
+            if entry is None:
+                return
+            snap = self._session.get_snapshot()
+            if not self._match_needs_mmr_fallback(snap, target_pid):
+                return
+            print(
+                f"[MMRBridge] MMR post-partido confirmado (PL {target_pid}): "
+                f"{entry.skill_rating} (cached={result.cached})",
+                flush=True,
+            )
+            self._handle_skill_update(
+                SkillUpdateEvent(
+                    playlist_id=target_pid,
+                    mmr=entry.skill_rating,
+                    mu=entry.mu,
+                    sigma=entry.sigma,
+                    tier=entry.tier,
+                    division=entry.division,
+                    source="psynet_bridge",
+                )
+            )
+
+    def _on_bridge_fetch_failed(self, reason: str, message: str) -> None:
+        get_logger().info("[MMRBridge] Fallback sin datos (%s): %s", reason, message)
+        self._set_debug_issue("bridge", f"Bridge ({reason}): {message}")
 
     def _on_player_name_detected(self, name: str) -> None:
         cleaned = name.strip()
@@ -499,9 +887,11 @@ class TrackerController(QObject):
                 )
             )
             self._cancel_ocr_timers()
+            self._cancel_bridge_post_match_timer()
 
     def _on_snapshot_updated(self, snapshot: SessionSnapshot) -> None:
         self._overlay.update_snapshot(snapshot)
+        self._rank_overlay.update_snapshot(snapshot)
         self._sync_tray(snapshot)
 
     def _sync_tray(self, snapshot: SessionSnapshot) -> None:
@@ -511,6 +901,7 @@ class TrackerController(QObject):
             auto_hide=self._config.auto_hide_in_match,
             autostart_enabled=self._config.start_with_windows,
             scoreboard_ocr_enabled=self._config.scoreboard_ocr_enabled,
+            debug_mode=self._config.debug_mode,
             auto_detect_playlist=self._config.auto_detect_playlist,
             active_playlist_id=snapshot.active_playlist_id,
             can_restore_previous=snapshot.can_restore_previous,
@@ -529,17 +920,26 @@ class TrackerController(QObject):
     def toggle_locked(self) -> None:
         new_state = not self._overlay.is_locked
         self._overlay.set_locked(new_state)
+        self._rank_overlay.set_locked(new_state)
         self._config.locked = new_state
         pos = self._overlay.pos()
         self._config.window_x = pos.x()
         self._config.window_y = pos.y()
         self._config.ui_scale = clamp_ui_scale(self._overlay.ui_scale)
+        rpos = self._rank_overlay.pos()
+        self._config.rank_overlay_x = rpos.x()
+        self._config.rank_overlay_y = rpos.y()
+        self._config.rank_overlay_scale = clamp_ui_scale(self._rank_overlay.ui_scale)
+        self._config.rank_overlay_height_scale = clamp_rank_height_scale(
+            self._rank_overlay.height_scale
+        )
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
 
     def set_auto_hide(self, enabled: bool) -> None:
         self._config.auto_hide_in_match = enabled
         self._overlay.set_auto_hide(enabled)
+        self._rank_overlay.set_auto_hide(enabled)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
 
@@ -547,6 +947,12 @@ class TrackerController(QObject):
         self._config.scoreboard_ocr_enabled = enabled
         if not enabled:
             self._cancel_ocr_timers()
+        self._persist_config()
+        self._sync_tray(self._session.get_snapshot())
+
+    def set_debug_mode(self, enabled: bool) -> None:
+        self._config.debug_mode = enabled
+        self._overlay.set_debug_mode(enabled)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
 
@@ -589,6 +995,38 @@ class TrackerController(QObject):
         self._config.ui_scale = clamp_ui_scale(scale)
         self._persist_config()
 
+    def _on_mmr_overlay_visibility_toggled(self, visible: bool) -> None:
+        self._config.overlay_mmr_visible = visible
+        self._persist_config()
+
+    def _on_rank_overlay_position_changed(self, x: int, y: int) -> None:
+        self._config.rank_overlay_x = x
+        self._config.rank_overlay_y = y
+        self._persist_config()
+
+    def _on_rank_overlay_scale_changed(self, scale: float) -> None:
+        self._config.rank_overlay_scale = clamp_ui_scale(scale)
+        self._persist_config()
+
+    def _on_rank_overlay_height_scale_changed(self, height_scale: float) -> None:
+        self._config.rank_overlay_height_scale = clamp_rank_height_scale(height_scale)
+        self._persist_config()
+
+    def _on_rank_overlay_visibility_toggled(self, visible: bool) -> None:
+        self._config.overlay_rank_visible = visible
+        self._persist_config()
+
+    def _on_rank_overlay_visibility_rules_changed(
+        self,
+        show_on_searching: bool,
+        show_on_post_match: bool,
+        show_always: bool,
+    ) -> None:
+        self._config.rank_show_on_searching = show_on_searching
+        self._config.rank_show_on_post_match = show_on_post_match
+        self._config.rank_show_always = show_always
+        self._persist_config()
+
     def _on_auto_playlist_selected(self) -> None:
         self._config.auto_detect_playlist = True
         self._session.set_auto_detect_playlist(True)
@@ -605,6 +1043,27 @@ class TrackerController(QObject):
     def start_new_session(self) -> None:
         self._session.start_new_session()
         self._tray.show_message("RocketStats", "Nueva sesión iniciada.")
+
+    def _on_configure_bridge_gui(self) -> None:
+        dialog = BridgeSettingsDialog(
+            enabled=self._config.mmr_bridge_enabled,
+            bridge_url=self._config.mmr_bridge_url,
+            api_key=self._config.mmr_bridge_api_key,
+            platform=self._config.local_player_platform,
+            player_id=self._config.local_player_id,
+        )
+        if dialog.exec() != BridgeSettingsDialog.DialogCode.Accepted:
+            return
+        self._config.mmr_bridge_enabled = dialog.bridge_enabled
+        self._config.mmr_bridge_url = dialog.bridge_url
+        self._config.mmr_bridge_api_key = dialog.bridge_api_key
+        self._config.local_player_platform = dialog.player_platform
+        self._config.local_player_id = dialog.player_id
+        self._clear_debug_issue("bridge")
+        self._clear_debug_issue("player_id")
+        self._persist_config()
+        if self._game_active and not self._simulate and not self._startup_bridge_fetched:
+            self._trigger_bridge_startup_fetch()
 
     def _on_setup_stats_api_gui(self) -> None:
         _path, changed, msg = ensure_stats_api_ini(
@@ -728,6 +1187,7 @@ class TrackerController(QObject):
 
         self._tray.hide()
         self._overlay.close()
+        self._rank_overlay.close()
         self._persist_config()
         self._db.close()
 

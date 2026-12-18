@@ -53,6 +53,18 @@ START_MATCHMAKING_PLAYLISTS_PATTERN: re.Pattern[str] = re.compile(
     """
 )
 
+MATCHMAKING_START_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Matchmaking:\s*(?:StartMatchmaking\b|Creating\s+RPC_StartMatchmaking)
+    """
+)
+
+MATCHMAKING_CANCEL_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    (?:OnlineGameMatchmaking_X_\d+::Searching\.Cancel\(\)|(?:Player)?CancelMatchmaking|StopMatchmaking)
+    """
+)
+
 # 1) Lines that contain both Playlist and Mu (and optional Sigma), e.g.:
 #    [0124.12] OnlineGameSkill: UpdateSkill Playlist=11 Mu=75.7500 Sigma=2.5000
 #    [0124.12] PsyNet: Skill PlaylistId: 13, Mu: 74.20, Sigma: 2.50
@@ -156,6 +168,13 @@ EARLY_LEAVE_DISCONNECT_PATTERN: re.Pattern[str] = re.compile(
     """
 )
 
+# Local Main Menu map load (excludes `Browse: <ip>:<port>/MENU_Main_p` when connecting to a server).
+LOCAL_MENU_LOAD_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    (?:DevNet:\s*Browse|Log:\s*LoadMap):\s*MENU_Main_p\b
+    """
+)
+
 REWARD_MATCH_ID_PATTERN: re.Pattern[str] = re.compile(
     r"""(?ix)
     in\s+match\s+with\s+ID\s*=\s*(?P<match_id>[A-Za-z0-9_-]+)
@@ -179,4 +198,42 @@ LOCAL_PLAYER_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
         DevNet:\s*(?:URL:\s*Adding\s+default\s+option\s+|Browse:\s*[^\s\r\n]*?\?)Name=(?P<name>[^\s\r\n?]+)
         """
     ),
+)
+
+# 8) Local player platform + account ID auto-detected on Rocket League boot (Steam / Epic):
+#    [0009.29] AuthPsyNetCritical: Requesting auth ticket from platform for 'Steam|76561199047811285|0'
+#    [0009.29] Party: HandleLocalPlayerLoginStatusChanged PlayerName=AlexBalastegui PlayerID=Steam|76561199047811285|0 ... IsPrimary=True
+#    [0012.97] AuthPsyNetCritical: Primary player ID? 'Steam|76561199047811285|0' Logging In PlayerID '76561199047811285'
+#    [0013.83] SettingsExport: CreateSnapshot Metadata {"userId":"Steam|76561199047811285|0",...}
+LOCAL_PLAYER_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"""(?ix)
+        Requesting\s+auth\s+ticket\s+from\s+platform\s+for\s+
+        '(?P<platform>Steam|Epic|PS4|XboxOne|Switch)\|(?P<player_id>[A-Za-z0-9_-]+)\|\d+'
+        """
+    ),
+    re.compile(
+        r"""(?ix)
+        Primary\s+player\s+ID\?\s*
+        '(?P<platform>Steam|Epic|PS4|XboxOne|Switch)\|(?P<player_id>[A-Za-z0-9_-]+)\|\d+'
+        """
+    ),
+    re.compile(
+        r"""(?ix)
+        Party:\s*HandleLocalPlayerLoginStatusChanged\s+.*?
+        PlayerID=(?P<platform>Steam|Epic|PS4|XboxOne|Switch)\|(?P<player_id>[A-Za-z0-9_-]+)\|\d+
+        .*?\bIsPrimary=True\b
+        """
+    ),
+    re.compile(
+        r"""(?ix)
+        "userId"\s*:\s*"(?P<platform>Steam|Epic|PS4|XboxOne|Switch)\|(?P<player_id>[A-Za-z0-9_-]+)\|\d+"
+        """
+    ),
+)
+
+# Fallback for Epic-only logs where only EpicAccountId=<32-hex> appears:
+#    [0013.50] Log: [HandleVoiceModerationAgreementCallback] EpicAccountId=82bb4d471e9a4c5d850da0dad8fb7006
+LOCAL_EPIC_ACCOUNT_ID_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)\bEpicAccountId=(?P<player_id>[0-9a-f]{32})\b"""
 )

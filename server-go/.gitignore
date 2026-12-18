@@ -1,0 +1,19 @@
+# Secretos y configuracion local
+.env
+.env.local
+.env.*.local
+
+# Sesion persistente de Epic Games (tokens de refresco)
+epic_session.json
+*.session.json
+data/
+
+# Binarios compilados
+bin/
+rocketstats-bridge
+rocketstats-bridge-*
+*.exe
+*.out
+
+# Logs locales
+*.log

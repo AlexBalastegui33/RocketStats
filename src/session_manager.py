@@ -76,6 +76,7 @@ class SessionManager:
 
         # Per-playlist MMR boundaries: playlist_id -> [start_mmr, current_mmr]
         self._playlist_mmr: dict[int, list[int | None]] = {}
+        self._playlist_rank: dict[int, tuple[int, int]] = {}
         self._playlist_start_from_seed: set[int] = set()
         self._matches: list[MatchRecord] = []
 
@@ -171,6 +172,7 @@ class SessionManager:
         self._has_started_first_match = False
         self._matches = []
         self._playlist_mmr = {}
+        self._playlist_rank = {}
         self._playlist_start_from_seed = set()
         self._recent_pre_end_skill.clear()
         self._last_live_score = None
@@ -190,6 +192,11 @@ class SessionManager:
             else:
                 # Discard empty placeholder session so the DB stays clean.
                 self._db.delete_session(latest_id)
+
+        if self._auto_detect_playlist:
+            last_pid = self._db.get_last_played_playlist_id()
+            if last_pid is not None and last_pid in PLAYLISTS:
+                self._active_playlist_id = last_pid
 
         self._open_fresh_session(now, carry_over_mmr=False)
         self._refresh_restorable_candidate()
@@ -585,6 +592,9 @@ class SessionManager:
         with self._lock:
             self._rotate_if_expired(ts)
 
+            if event.tier is not None and event.division is not None:
+                self._playlist_rank[pid] = (event.tier, event.division)
+
             bounds = self._playlist_mmr.get(pid)
             pending = [
                 m for m in self._matches if m.playlist_id == pid and m.status == "pending"
@@ -722,7 +732,10 @@ class SessionManager:
                         bounds[1] = new_mmr
                         self._db.upsert_session_playlist(self._session_id, pid, bounds[0], new_mmr)
 
-            if self._auto_detect_playlist and event.source != "launch_log_seed":
+            if self._auto_detect_playlist and event.source not in (
+                "launch_log_seed",
+                "psynet_bridge_init",
+            ):
                 self._active_playlist_id = pid
 
             self._last_activity_at = ts
@@ -1026,6 +1039,7 @@ class SessionManager:
                     else:
                         estimated_net_delta = est_pending_sum
 
+                rank_info = self._playlist_rank.get(pid)
                 playlists[pid] = PlaylistSessionStats(
                     playlist_id=pid,
                     short_name=playlist_short_name(pid),
@@ -1041,6 +1055,8 @@ class SessionManager:
                     pending_matches=pending_count,
                     estimated_mmr=estimated_mmr,
                     estimated_net_delta=estimated_net_delta,
+                    current_tier=rank_info[0] if rank_info is not None else None,
+                    current_division=rank_info[1] if rank_info is not None else None,
                 )
 
             return SessionSnapshot(

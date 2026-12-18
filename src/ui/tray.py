@@ -54,10 +54,12 @@ class TrackerTray(QObject):
     toggle_auto_hide_requested = Signal(bool)
     toggle_autostart_requested = Signal(bool)
     toggle_scoreboard_ocr_requested = Signal(bool)
+    toggle_debug_mode_requested = Signal(bool)
     playlist_auto_requested = Signal()
     playlist_selected = Signal(int)
     restore_session_requested = Signal()
     new_session_requested = Signal()
+    configure_bridge_requested = Signal()
     setup_stats_api_requested = Signal()
     check_updates_requested = Signal()
     open_data_folder_requested = Signal()
@@ -74,6 +76,7 @@ class TrackerTray(QObject):
         auto_hide: bool = False,
         autostart_enabled: bool = False,
         scoreboard_ocr_enabled: bool = True,
+        debug_mode: bool = False,
         auto_detect_playlist: bool = True,
         active_playlist_id: int = 11,
         can_restore_previous: bool = False,
@@ -172,6 +175,12 @@ class TrackerTray(QObject):
         # Settings submenu (zero-terminal controls for sharing the .exe)
         settings_menu = self._menu.addMenu("Configuración")
 
+        configure_bridge_action = QAction("Servidor MMR privado (PsyNet)...", settings_menu)
+        configure_bridge_action.triggered.connect(
+            lambda _c: self.configure_bridge_requested.emit()
+        )
+        settings_menu.addAction(configure_bridge_action)
+
         setup_api_action = QAction("Activar / Verificar Stats API de RL", settings_menu)
         setup_api_action.triggered.connect(lambda _c: self.setup_stats_api_requested.emit())
         settings_menu.addAction(setup_api_action)
@@ -185,6 +194,16 @@ class TrackerTray(QObject):
             lambda checked: self.toggle_scoreboard_ocr_requested.emit(checked)
         )
         settings_menu.addAction(self._scoreboard_ocr_action)
+
+        self._debug_mode_action = QAction(
+            "Modo debug (mostrar fallos en F8)", settings_menu
+        )
+        self._debug_mode_action.setCheckable(True)
+        self._debug_mode_action.setChecked(debug_mode)
+        self._debug_mode_action.triggered.connect(
+            lambda checked: self.toggle_debug_mode_requested.emit(checked)
+        )
+        settings_menu.addAction(self._debug_mode_action)
 
         check_updates_action = QAction("Comprobar actualizaciones...", settings_menu)
         check_updates_action.triggered.connect(
@@ -252,6 +271,7 @@ class TrackerTray(QObject):
         auto_hide: bool,
         autostart_enabled: bool,
         scoreboard_ocr_enabled: bool,
+        debug_mode: bool = False,
         auto_detect_playlist: bool,
         active_playlist_id: int,
         can_restore_previous: bool,
@@ -261,6 +281,7 @@ class TrackerTray(QObject):
         self._auto_hide_action.setChecked(auto_hide)
         self._autostart_action.setChecked(autostart_enabled)
         self._scoreboard_ocr_action.setChecked(scoreboard_ocr_enabled)
+        self._debug_mode_action.setChecked(debug_mode)
         self._restore_action.setEnabled(can_restore_previous)
         if auto_detect_playlist:
             self._auto_playlist_action.setChecked(True)

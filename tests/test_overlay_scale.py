@@ -332,3 +332,46 @@ def test_f9_and_f10_footer_appears_below_without_widening_overlay(qapp: QApplica
     pm = QPixmap(spark.size())
     spark.render(pm)
     assert not pm.isNull()
+
+
+def test_f9_eye_button_toggles_hidden_state_without_widening(qapp: QApplication) -> None:
+    del qapp
+    overlay = OverlayWindow(ui_scale=1.0, locked=True, expanded=False, user_visible=True)
+    overlay.set_game_active(True)
+    overlay.update_snapshot(_sample_snapshot())
+    locked_width = overlay.sizeHint().width()
+
+    emitted: list[bool] = []
+    overlay.visibility_toggled.connect(emitted.append)
+
+    # Unlock (F9): eye button becomes visible, width stays identical
+    overlay.set_locked(False)
+    assert overlay._eye_btn.isHidden() is False
+    assert overlay.sizeHint().width() == locked_width
+    assert overlay.windowOpacity() == pytest.approx(1.0)
+
+    # Click eye -> hides overlay on lock, stays visible as semi-transparent ghost during F9 edit
+    overlay._eye_btn.click()
+    assert overlay.is_user_visible is False
+    assert emitted == [False]
+    assert overlay.isVisible() is True
+    assert overlay.windowOpacity() < 0.6
+
+    # Lock (F9) -> hidden overlay disappears completely
+    overlay.set_locked(True)
+    assert overlay.isVisible() is False
+
+    # Unlock (F9) again -> hidden overlay reappears as ghost so user can re-enable it
+    overlay.set_locked(False)
+    assert overlay.isVisible() is True
+    assert overlay.windowOpacity() < 0.6
+
+    # Click eye again -> re-enabled at full opacity and stays visible after locking
+    overlay._eye_btn.click()
+    assert overlay.is_user_visible is True
+    assert emitted == [False, True]
+    assert overlay.windowOpacity() == pytest.approx(1.0)
+
+    overlay.set_locked(True)
+    assert overlay.isVisible() is True
+    overlay.close()

@@ -1,4 +1,4 @@
-# RocketStats (`v0.2`) — Rocket League Session Tracker Overlay (EAC-Safe)
+# RocketStats (`v0.3`) — Rocket League Session Tracker Overlay (EAC-Safe)
 
 Overlay minimalista, ultraligero, **100 % portátil** y **100 % compatible con Easy Anti-Cheat (EAC)** para hacer seguimiento en tiempo real de tu MMR, racha, historial de partidos y MVPs en sesiones competitivas de Rocket League en Windows.
 
@@ -10,7 +10,7 @@ No necesitas instalar Python ni usar la terminal. Todos los archivos del program
 
 ### 1. Descarga el instalador
 Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
-- **[Descargar RocketStatsInstaller.exe (v0.2)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
+- **[Descargar RocketStatsInstaller.exe (v0.3)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
 
 ### 2. Instala en una carpeta portátil
 1. Ejecuta **`RocketStatsInstaller.exe`**.
@@ -24,8 +24,9 @@ Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
 > <TuCarpeta>/
 > ├── RocketStats.exe      ← Ejecutable principal (sin consola)
 > ├── src/                 ← Código Python editable
+> ├── assets/ranks/        ← Iconos de rangos y tabla de MMR (`thresholds.json`)
 > ├── _internal/           ← Runtime embebido (Python + PySide6)
-> ├── version.json         ← Versión instalada (v0.2)
+> ├── version.json         ← Versión instalada (v0.3)
 > ├── config.json          ← Se crea en el 1.er arranque (tu configuración)
 > ├── data/tracker.db      ← Se crea en el 1.er arranque (tu base de datos de MMR)
 > └── logs/rocketstats.log ← Se crea en el 1.er arranque (logs de diagnóstico)
@@ -67,8 +68,13 @@ Esto habilita el *flip model* moderno de DXGI en Windows 11, logrando una latenc
 
 ---
 
-## Características (`v0.2`)
+## Características (`v0.3`)
 
+- **Overlay vertical de Rango y División (estilo RankViewer):** Muestra tu MMR actual, rango/división, barra de progreso vertical y exactamente cuántos puntos te faltan para subir (`+X`) o bajar (`-X`) de división con los 23 iconos oficiales de Rocket League y tablas reales de Rocket League Tracker (`assets/ranks/thresholds.json`).
+  - Redimensionado independiente estilo Word en **`F9`** (bordes laterales para escala de iconos/texto, bordes superior/inferior para longitud de barra y esquinas para ambos) con ajuste magnético al ras del borde de pantalla (0 px).
+  - Visibilidad inteligente configurable desde **`F9`** (**Buscando**, **Fin** de partida o **Siempre**), ocultándose automáticamente al instante al volver al menú principal (`MatchDestroyed` vía Stats API + respaldo en `Launch.log`).
+  - Botón de ojo en **`F9`** para ocultar/mostrar individualmente cada overlay (MMR y Rango).
+- **Integración con Bridge privado de MMR (`server-go`):** Consulta tu MMR real al abrir Rocket League (para mostrar el último modo jugado desde el primer segundo) y como respaldo tras cada partida si `Launch.log`/OCR no lo confirman. Incluye lista blanca editable en caliente (`allowed_players.txt`) en el servidor Go y pie de depuración opcional en `F8` (**Bandeja → Configuración → Modo Debug**).
 - **Seguimiento independiente por playlist:** Ranked 2v2 (`11`), Ranked 3v3 (`13`) y Ranked 1v1 (`10`), conservando MMR inicial, MMR actual, delta neto, W/L, % de victoria, **partidos con MVP (`★`)** y racha activa por separado sin mezclar playlists.
 - **MMR estimado al instante (`≈`) + confirmación exacta:** Al acabar cada partido muestra al momento el MMR estimado (`≈+9` / `≈-9`) y lo sustituye automáticamente por el MMR exacto en cuanto llega la confirmación del marcador post-partido (OCR ligero opcional) o de `Launch.log` al volver a buscar cola (incluso tras *Instant Leave* / Forfeit, sin falsos `+0`).
 - **Detección automática de usuario:** Identifica tu nombre visible de Rocket League al iniciar el juego sin configuración manual.
@@ -143,7 +149,7 @@ pytest -v
 ### Compilar y publicar una nueva Release en GitHub
 - **Compilar todo (app + `RocketStats.zip` + `RocketStats-src.zip` + `RocketStatsInstaller.exe`):**
   ```powershell
-  .\.venv\Scripts\python.exe build_exe.py --version v0.2
+  .\.venv\Scripts\python.exe build_exe.py --version v0.3
   ```
 - **Publicar una nueva Release completa en GitHub en 1 comando:**
   ```powershell

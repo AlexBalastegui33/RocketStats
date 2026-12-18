@@ -1,0 +1,15 @@
+# ==============================================================================
+# Lista de usuarios permitidos para consultar /v1/mmr (hot-reload automatico)
+# Copia este archivo a ./data/allowed_players.txt y editalo cuando quieras:
+#   nano /opt/rocketstats-bridge/data/allowed_players.txt
+# NO hace falta reiniciar el servicio al guardar cambios.
+#
+# Formatos aceptados (uno por linea, no distingue mayusculas/minusculas):
+#   NombreDeAmigo                       -> Username (nick de Steam/Epic)
+#   steam:76561199047811285             -> Plataforma + ID exacto (mas seguro)
+#   epic:82bb4d471e9a4c5d850da0dad8fb7006
+#   Steam|76561199047811285|0           -> Formato PsyNet
+# Puedes poner comentarios con # al inicio o al final de la linea.
+# ==============================================================================
+# TuUsuario
+# steam:76561190000000000  # Amigo 1

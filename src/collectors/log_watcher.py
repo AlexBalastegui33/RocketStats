@@ -15,8 +15,13 @@ from PySide6.QtCore import QObject, Signal
 from src.collectors.log_patterns import (
     DEBUG_LOG_KEYWORDS,
     EARLY_LEAVE_DISCONNECT_PATTERN,
+    LOCAL_EPIC_ACCOUNT_ID_PATTERN,
+    LOCAL_MENU_LOAD_PATTERN,
+    LOCAL_PLAYER_ID_PATTERNS,
     LOCAL_PLAYER_NAME_PATTERNS,
     MATCH_ENDED_LOG_PATTERN,
+    MATCHMAKING_CANCEL_PATTERN,
+    MATCHMAKING_START_PATTERN,
     MU_ONLY_PATTERN,
     PARTY_LEADER_MMR_PATTERN,
     PLAYLIST_CONTEXT_PATTERN,
@@ -76,7 +81,12 @@ class LaunchLogParser:
         self._pending_party_leader_mu: float | None = None
         self._active_match: _ActiveLogMatch | None = None
         self._detected_player_name: str | None = None
+        self._detected_player_platform: str | None = None
+        self._detected_player_id: str | None = None
+        self._detected_primary_id: bool = False
         self._in_training: bool = False
+        self._is_searching: bool = False
+        self._menu_entered_count: int = 0
 
     @property
     def last_playlist_id(self) -> int | None:
@@ -87,8 +97,22 @@ class LaunchLogParser:
         return self._detected_player_name
 
     @property
+    def detected_player_identity(self) -> tuple[str, str] | None:
+        if self._detected_player_platform and self._detected_player_id:
+            return (self._detected_player_platform, self._detected_player_id)
+        return None
+
+    @property
     def in_training(self) -> bool:
         return self._in_training
+
+    @property
+    def is_searching(self) -> bool:
+        return self._is_searching
+
+    @property
+    def menu_entered_count(self) -> int:
+        return self._menu_entered_count
 
     def is_debug_relevant(self, line: str) -> bool:
         lowered = line.lower()
@@ -143,6 +167,30 @@ class LaunchLogParser:
                     self._detected_player_name = cand
                 break
 
+        # Auto-discover local player platform + account ID for the private PsyNet MMR bridge.
+        for id_pat in LOCAL_PLAYER_ID_PATTERNS:
+            id_match = id_pat.search(cleaned)
+            if id_match:
+                plat = id_match.group("platform").strip().lower()
+                pid_val = id_match.group("player_id").strip()
+                if plat and pid_val:
+                    self._detected_player_platform = plat
+                    self._detected_player_id = pid_val
+                    self._detected_primary_id = True
+                break
+        else:
+            if not self._detected_primary_id:
+                epic_match = LOCAL_EPIC_ACCOUNT_ID_PATTERN.search(cleaned)
+                if epic_match:
+                    self._detected_player_platform = "epic"
+                    self._detected_player_id = epic_match.group("player_id").strip()
+
+        # Matchmaking search start / cancel detection (used by RankViewer auto-visibility).
+        if MATCHMAKING_START_PATTERN.search(cleaned):
+            self._is_searching = True
+        elif MATCHMAKING_CANCEL_PATTERN.search(cleaned):
+            self._is_searching = False
+
         # Skill / MMR parsing (preserves exact parse_line behavior).
         skill_event = self.parse_line(cleaned)
         if skill_event is not None:
@@ -160,6 +208,7 @@ class LaunchLogParser:
             res_id = res_match.group("res_id")
             if pid in PLAYLISTS:
                 self._in_training = False
+                self._is_searching = False
                 # If a prior active match never received an end event, close it first.
                 if (
                     self._active_match is not None
@@ -194,6 +243,7 @@ class LaunchLogParser:
             if score_event.playlist_id in PLAYLISTS:
                 self._in_training = False
                 if not score_event.is_final:
+                    self._is_searching = False
                     if self._active_match is None or self._active_match.ended:
                         self._active_match = _ActiveLogMatch(
                             playlist_id=score_event.playlist_id,
@@ -227,13 +277,14 @@ class LaunchLogParser:
                 events.append(self._finalize_active_match())
             return events
 
-        # Early forfeit / instant leave disconnect (e.g. Champions Field forfeit -> Main Menu).
-        if EARLY_LEAVE_DISCONNECT_PATTERN.search(cleaned) or RICH_PRESENCE_MENU_PATTERN.search(
-            cleaned
-        ):
+        # Early forfeit / instant leave disconnect or return to Main Menu / Training.
+        is_early_leave = bool(EARLY_LEAVE_DISCONNECT_PATTERN.search(cleaned))
+        is_local_menu = bool(LOCAL_MENU_LOAD_PATTERN.search(cleaned))
+        is_rich_menu = bool(RICH_PRESENCE_MENU_PATTERN.search(cleaned))
+        if is_early_leave or is_local_menu or is_rich_menu:
             if "in training" in cleaned.lower():
                 self._in_training = True
-            elif "main menu" in cleaned.lower():
+            elif is_local_menu or "main menu" in cleaned.lower():
                 self._in_training = False
             if (
                 self._active_match is not None
@@ -241,8 +292,9 @@ class LaunchLogParser:
                 and self._active_match.seen_presence
             ):
                 events.append(self._finalize_active_match())
-            elif RICH_PRESENCE_MENU_PATTERN.search(cleaned):
+            if is_local_menu or is_rich_menu:
                 self._active_match = None
+                self._menu_entered_count += 1
             return events
 
         return events
@@ -442,7 +494,10 @@ class LogWatcherWorker(QObject):
     match_started = Signal(object)  # MatchStartedEvent
     match_ended = Signal(object)  # MatchEndedEvent
     training_state_changed = Signal(bool)
+    searching_state_changed = Signal(bool)
+    menu_entered = Signal()
     player_name_detected = Signal(str)
+    player_id_detected = Signal(str, str)  # (platform, player_id)
     status_changed = Signal(str)
 
     def __init__(
@@ -465,7 +520,10 @@ class LogWatcherWorker(QObject):
             start_from_beginning=seed_existing,
         )
         self._emitted_player_name: str | None = None
+        self._emitted_player_identity: tuple[str, str] | None = None
         self._emitted_training_state: bool | None = None
+        self._emitted_searching_state: bool = False
+        self._emitted_menu_count: int = 0
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -497,6 +555,11 @@ class LogWatcherWorker(QObject):
             if self._parser.detected_player_name:
                 self._emitted_player_name = self._parser.detected_player_name
                 self.player_name_detected.emit(self._emitted_player_name)
+            if self._parser.detected_player_identity is not None:
+                self._emitted_player_identity = self._parser.detected_player_identity
+                self.player_id_detected.emit(*self._emitted_player_identity)
+            # Sync menu counter after historical seed so old Main Menu lines don't fire on live tail.
+            self._emitted_menu_count = self._parser.menu_entered_count
             if log_is_fresh:
                 for event in latest_by_playlist.values():
                     seeded = replace(event, source="launch_log_seed")
@@ -554,6 +617,14 @@ class LogWatcherWorker(QObject):
                     self._emitted_training_state = self._parser.in_training
                     logger.info("[LogWatcher] TrainingState=%s", self._emitted_training_state)
                     self.training_state_changed.emit(self._emitted_training_state)
+                if self._parser.is_searching != self._emitted_searching_state:
+                    self._emitted_searching_state = self._parser.is_searching
+                    logger.info("[LogWatcher] SearchingState=%s", self._emitted_searching_state)
+                    self.searching_state_changed.emit(self._emitted_searching_state)
+                if self._parser.menu_entered_count != self._emitted_menu_count:
+                    self._emitted_menu_count = self._parser.menu_entered_count
+                    logger.info("[LogWatcher] MenuEntered")
+                    self.menu_entered.emit()
                 if (
                     self._parser.detected_player_name
                     and self._parser.detected_player_name != self._emitted_player_name
@@ -561,4 +632,15 @@ class LogWatcherWorker(QObject):
                     self._emitted_player_name = self._parser.detected_player_name
                     logger.info("[LogWatcher] PlayerName=%s", self._emitted_player_name)
                     self.player_name_detected.emit(self._emitted_player_name)
+                if (
+                    self._parser.detected_player_identity is not None
+                    and self._parser.detected_player_identity != self._emitted_player_identity
+                ):
+                    self._emitted_player_identity = self._parser.detected_player_identity
+                    logger.info(
+                        "[LogWatcher] PlayerID=%s|%s",
+                        self._emitted_player_identity[0],
+                        self._emitted_player_identity[1],
+                    )
+                    self.player_id_detected.emit(*self._emitted_player_identity)
             self._stop_event.wait(self._poll_interval_sec)

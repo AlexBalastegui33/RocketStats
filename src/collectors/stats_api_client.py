@@ -56,6 +56,11 @@ _MATCH_END_EVENTS = {
     "game_over",
 }
 
+_MATCH_DESTROYED_EVENTS = {
+    "match_destroyed",
+    "matchdestroyed",
+}
+
 
 def _coerce_int(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
@@ -634,6 +639,7 @@ class StatsApiClientWorker(QObject):
 
     match_started = Signal(object)  # MatchStartedEvent
     match_ended = Signal(object)  # MatchEndedEvent
+    match_destroyed = Signal(str)  # match_guid ("" for offline/freeplay)
     connection_changed = Signal(bool)
 
     def __init__(
@@ -753,6 +759,16 @@ class StatsApiClientWorker(QObject):
                         self._seen_debug_events.add(ev_name)
                         print(f"[DEBUG-STATSAPI] {ev_name}: {str(payload)[:400]}", flush=True)
                 event = self._tracker.process_message(payload)
+                norm_ev = ev_low.split(":", 1)[1].strip() if ":" in ev_low else ev_low
+                if norm_ev in _MATCH_DESTROYED_EVENTS:
+                    flat_destroy = _flatten_envelope(payload)
+                    destroyed_guid = str(
+                        flat_destroy.get("MatchGuid")
+                        or flat_destroy.get("MatchGUID")
+                        or flat_destroy.get("match_guid")
+                        or ""
+                    )
+                    self.match_destroyed.emit(destroyed_guid)
                 if isinstance(event, MatchStartedEvent):
                     logger.info(
                         "[StatsAPI] -> MatchStarted playlist=%s guid=%s",

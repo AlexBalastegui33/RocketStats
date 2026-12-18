@@ -211,6 +211,12 @@ def sync_editable_src(bundle_dir: Path = BUNDLE_DIR, version_tag: str | None = N
         dst_src,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
     )
+    src_ranks = ASSETS_DIR / "ranks"
+    if src_ranks.is_dir():
+        dst_ranks = bundle_dir / "assets" / "ranks"
+        if dst_ranks.exists():
+            shutil.rmtree(dst_ranks)
+        shutil.copytree(src_ranks, dst_ranks)
     readme = PROJECT_ROOT / "README.md"
     if readme.exists():
         shutil.copy2(readme, bundle_dir / "README.md")
@@ -254,7 +260,9 @@ def create_release_zips(
     with zipfile.ZipFile(
         src_zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
     ) as zsrc:
-        for rel_root in (bundle_dir / "src",):
+        for rel_root in (bundle_dir / "src", bundle_dir / "assets" / "ranks"):
+            if not rel_root.exists():
+                continue
             for file_path in sorted(rel_root.rglob("*")):
                 if file_path.is_dir():
                     continue

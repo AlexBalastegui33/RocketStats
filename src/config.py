@@ -34,6 +34,8 @@ DEFAULT_CONFIG_PATH = default_app_data_dir() / "config.json"
 
 MIN_UI_SCALE = 0.65
 MAX_UI_SCALE = 2.00
+MIN_RANK_HEIGHT_SCALE = 0.55
+MAX_RANK_HEIGHT_SCALE = 2.50
 
 
 def clamp_ui_scale(value: object, default: float = 1.0) -> float:
@@ -45,6 +47,18 @@ def clamp_ui_scale(value: object, default: float = 1.0) -> float:
     if numeric != numeric:  # NaN guard
         return default
     clamped = max(MIN_UI_SCALE, min(MAX_UI_SCALE, numeric))
+    return round(clamped, 2)
+
+
+def clamp_rank_height_scale(value: object, default: float = 1.0) -> float:
+    """Clamp independent vertical length scale for the RankViewer progress bar."""
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if numeric != numeric:
+        return default
+    clamped = max(MIN_RANK_HEIGHT_SCALE, min(MAX_RANK_HEIGHT_SCALE, numeric))
     return round(clamped, 2)
 
 
@@ -74,6 +88,15 @@ class AppConfig:
     ui_scale: float = 1.0
     locked: bool = True
     expanded: bool = False
+    overlay_mmr_visible: bool = True
+    rank_overlay_x: int = -1
+    rank_overlay_y: int = 160
+    rank_overlay_scale: float = 1.0
+    rank_overlay_height_scale: float = 1.0
+    overlay_rank_visible: bool = True
+    rank_show_on_searching: bool = True
+    rank_show_on_post_match: bool = True
+    rank_show_always: bool = False
     auto_hide_in_match: bool = False
     default_playlist_id: int = DEFAULT_PLAYLIST_ID
     auto_detect_playlist: bool = True
@@ -86,11 +109,32 @@ class AppConfig:
     hotkey_toggle_lock: str = "F9"
     hotkey_restore_session: str = "F10"
     local_player_name: str = ""
+    local_player_platform: str = ""
+    local_player_id: str = ""
+    mmr_bridge_enabled: bool = True
+    mmr_bridge_url: str = "https://rocketstats-balas.duckdns.org"
+    mmr_bridge_api_key: str = "a1c908fe45a89ab46013948eebf0daf13cd7f52a38972e8252cafb5fa9ec68b3"
+    mmr_bridge_post_match_delay_sec: float = 22.0
+    debug_mode: bool = False
     game_poll_interval_ms: int = 3000
     start_with_windows: bool = False
     first_run_completed: bool = False
     scoreboard_ocr_enabled: bool = True
     max_recent_matches: int = 8
+
+    def resolve_mmr_bridge_url(self) -> str:
+        """Return configured MMR bridge URL (env var overrides config if set)."""
+        env_url = os.environ.get("ROCKETSTATS_BRIDGE_URL", "").strip()
+        if env_url:
+            return env_url.rstrip("/")
+        return self.mmr_bridge_url.strip().rstrip("/")
+
+    def resolve_mmr_bridge_api_key(self) -> str:
+        """Return configured MMR bridge API key (env var overrides config if set)."""
+        env_key = os.environ.get("ROCKETSTATS_BRIDGE_API_KEY", "").strip()
+        if env_key:
+            return env_key
+        return self.mmr_bridge_api_key.strip()
 
     def resolve_launch_log_path(self) -> Path:
         """Resolve Launch.log path, falling back to Rocket League's default location."""
@@ -123,6 +167,10 @@ def load_config(path: Path | None = None) -> AppConfig:
     filtered = {k: v for k, v in raw_data.items() if k in defaults}
     merged = {**defaults, **filtered}
     merged["ui_scale"] = clamp_ui_scale(merged.get("ui_scale", 1.0))
+    merged["rank_overlay_scale"] = clamp_ui_scale(merged.get("rank_overlay_scale", 1.0))
+    merged["rank_overlay_height_scale"] = clamp_rank_height_scale(
+        merged.get("rank_overlay_height_scale", 1.0)
+    )
     try:
         return AppConfig(**merged)
     except TypeError:

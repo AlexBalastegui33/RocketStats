@@ -232,6 +232,32 @@ class TrackerDatabase:
                 "active_playlist_id": int(row["active_playlist_id"]),
             }
 
+    def get_last_played_playlist_id(self) -> int | None:
+        """Return the playlist_id of the most recently played match (or latest session)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT playlist_id
+                FROM matches
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is not None and row["playlist_id"] is not None:
+                return int(row["playlist_id"])
+
+            sess_row = self._conn.execute(
+                """
+                SELECT active_playlist_id
+                FROM sessions
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if sess_row is not None and sess_row["active_playlist_id"] is not None:
+                return int(sess_row["active_playlist_id"])
+            return None
+
     def insert_mmr_snapshot(
         self,
         *,

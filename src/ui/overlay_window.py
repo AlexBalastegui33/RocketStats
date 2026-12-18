@@ -38,6 +38,7 @@ from src.models import (
     SessionSnapshot,
     format_mmr_delta,
 )
+from src.ui.overlay_controls import OverlayEyeButton
 
 # Palette constants (Modern Dark HUD)
 COLOR_BG = "rgba(13, 17, 23, 224)"
@@ -381,9 +382,11 @@ class OverlayWindow(QWidget):
     position_changed = Signal(int, int)
     scale_changed = Signal(float)
     playlist_selected = Signal(int)
+    visibility_toggled = Signal(bool)
 
     SCALE_STEP = 0.05
     BASE_WIDTH = 372
+    HIDDEN_EDIT_OPACITY = 0.45
 
     def __init__(
         self,
@@ -393,15 +396,20 @@ class OverlayWindow(QWidget):
         ui_scale: float = 1.0,
         locked: bool = True,
         expanded: bool = False,
+        user_visible: bool = True,
         auto_hide_in_match: bool = False,
         max_recent_matches: int = 8,
+        debug_mode: bool = False,
     ) -> None:
         super().__init__(None)
         self._scale = clamp_ui_scale(ui_scale)
         self._locked = locked
         self._expanded = expanded
+        self._user_visible = bool(user_visible)
         self._auto_hide_in_match = auto_hide_in_match
         self._max_recent_matches = max_recent_matches
+        self._debug_mode = debug_mode
+        self._debug_issues: list[str] = []
         self._game_active = True
         self._drag_offset: QPoint | None = None
         self._preferred_pos = QPoint(x, y)
@@ -519,6 +527,24 @@ class OverlayWindow(QWidget):
         self._matches_list_label.setStyleSheet("line-height: 135%;")
         self._exp_layout.addWidget(self._matches_list_label)
 
+        # Optional debug footer inside F8 expanded panel (grows strictly downward, never widens HUD)
+        self._debug_container = QFrame(self._expanded_panel)
+        self._debug_container.setObjectName("debugBox")
+        self._debug_layout = QVBoxLayout(self._debug_container)
+        self._debug_layout.setContentsMargins(8, 5, 8, 5)
+        self._debug_layout.setSpacing(2)
+
+        self._debug_label = QLabel(self._debug_container)
+        self._debug_label.setTextFormat(Qt.TextFormat.RichText)
+        self._debug_label.setWordWrap(True)
+        self._debug_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        self._debug_layout.addWidget(self._debug_label)
+        self._debug_container.setVisible(self._debug_mode)
+        self._exp_layout.addWidget(self._debug_container)
+
         self._card_layout.addWidget(self._expanded_panel)
 
         # ---- Bottom Action Footer (F10 restore badge & F9 move/scale controls) ----
@@ -559,6 +585,10 @@ class OverlayWindow(QWidget):
         self._scale_up_btn.setToolTip("Aumentar tamaño (rueda arriba)")
         self._scale_up_btn.clicked.connect(lambda _c=False: self.adjust_scale(self.SCALE_STEP))
         self._unlock_bar_layout.addWidget(self._scale_up_btn)
+
+        self._eye_btn = OverlayEyeButton(visible=self._user_visible, parent=self._unlock_bar)
+        self._eye_btn.clicked.connect(self._on_eye_clicked)
+        self._unlock_bar_layout.addWidget(self._eye_btn)
 
         self._unlock_badge = QLabel("F9: fijar", self._unlock_bar)
         self._unlock_badge.setObjectName("unlockBadge")
@@ -629,6 +659,24 @@ class OverlayWindow(QWidget):
     def ui_scale(self) -> float:
         return self._scale
 
+    @property
+    def is_user_visible(self) -> bool:
+        return self._user_visible
+
+    def set_user_visible(self, visible: bool, *, emit: bool = False) -> None:
+        new_state = bool(visible)
+        if self._user_visible == new_state:
+            return
+        self._user_visible = new_state
+        self._eye_btn.set_overlay_visible(new_state)
+        self._refresh_visual_mode()
+        self._apply_visibility()
+        if emit:
+            self.visibility_toggled.emit(new_state)
+
+    def _on_eye_clicked(self) -> None:
+        self.set_user_visible(not self._user_visible, emit=True)
+
     def set_scale(self, scale: float, *, emit: bool = False) -> None:
         new_scale = clamp_ui_scale(scale)
         if abs(new_scale - self._scale) < 0.005:
@@ -645,12 +693,11 @@ class OverlayWindow(QWidget):
         if self._locked == locked:
             return
         self._locked = locked
-        was_visible = self.isVisible()
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, locked)
         self._refresh_visual_mode()
-        if was_visible:
-            self.show()
-        _apply_win32_click_through(int(self.winId()), locked)
+        self._apply_visibility()
+        if self.isVisible():
+            _apply_win32_click_through(int(self.winId()), locked)
 
     def set_expanded(self, expanded: bool) -> None:
         if self._expanded == expanded:
@@ -662,6 +709,60 @@ class OverlayWindow(QWidget):
         self._auto_hide_in_match = enabled
         self._apply_visibility()
 
+    def set_debug_mode(self, enabled: bool) -> None:
+        self._debug_mode = bool(enabled)
+        self._render_debug_box()
+        self._refresh_visual_mode()
+
+    def set_debug_issues(self, issues: list[str]) -> None:
+        self._debug_issues = [item.strip() for item in issues if item and item.strip()][-3:]
+        self._render_debug_box()
+        if self._debug_mode and self._expanded:
+            self._card.updateGeometry()
+            self._root_layout.activate()
+            self.adjustSize()
+            self._ensure_within_screen_bounds()
+            self._position_resize_grip()
+
+    def _render_debug_box(self) -> None:
+        self._debug_container.setVisible(self._debug_mode)
+        if not self._debug_mode:
+            return
+        if not self._debug_issues:
+            self._debug_label.setText(
+                f"<span style='color:{COLOR_TEXT_MUTED};'>DEBUG · Sin fallos activos</span>"
+            )
+            return
+        lines_html = "<br/>".join(
+            f"<span style='color:{COLOR_NEGATIVE};'>•</span> "
+            f"<span style='color:#FCA5A5;'>{self._escape_html(self._soft_wrap_tokens(msg))}</span>"
+            for msg in self._debug_issues
+        )
+        self._debug_label.setText(
+            f"<b style='color:{COLOR_PENDING};'>DEBUG · FALLOS</b><br/>{lines_html}"
+        )
+
+    @staticmethod
+    def _escape_html(text: str) -> str:
+        return (
+            text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+
+    @staticmethod
+    def _soft_wrap_tokens(text: str, max_chunk: int = 28) -> str:
+        """Insert zero-width break opportunities into long unbroken tokens so width never grows."""
+        parts: list[str] = []
+        for token in text.split(" "):
+            if len(token) > max_chunk:
+                chunks = [token[i : i + max_chunk] for i in range(0, len(token), max_chunk)]
+                parts.append("\u200b".join(chunks))
+            else:
+                parts.append(token)
+        return " ".join(parts)
+
     def set_game_active(self, active: bool) -> None:
         """Show/hide overlay based on Rocket League sleep vs active state."""
         self._game_active = active
@@ -669,7 +770,12 @@ class OverlayWindow(QWidget):
 
     def _refresh_visual_mode(self) -> None:
         s = self._scale
-        border = COLOR_BORDER_LOCKED if self._locked else COLOR_BORDER_UNLOCKED
+        if self._locked:
+            border = COLOR_BORDER_LOCKED
+        elif self._user_visible:
+            border = COLOR_BORDER_UNLOCKED
+        else:
+            border = "rgba(244, 63, 94, 185)"
         card_radius = self._px(12, minimum=6)
         badge_radius = self._px(4, minimum=3)
         pad_v = self._px(1, minimum=1)
@@ -716,12 +822,22 @@ class OverlayWindow(QWidget):
             f"color: {COLOR_TEXT_MUTED}; letter-spacing: {0.8 * s:.2f}px;"
         )
         self._matches_list_label.setFont(self._mono_font(9.0))
+        self._debug_label.setFont(self._mono_font(7.5))
+        self._debug_layout.setContentsMargins(
+            self._px(8, minimum=4),
+            self._px(5, minimum=3),
+            self._px(8, minimum=4),
+            self._px(5, minimum=3),
+        )
+        self._render_debug_box()
 
         # Scaled button sizes & labels
         scale_btn_h = self._px(18, minimum=14)
         scale_btn_w = self._px(18, minimum=14)
         self._scale_down_btn.setFixedSize(scale_btn_w, scale_btn_h)
         self._scale_up_btn.setFixedSize(scale_btn_w, scale_btn_h)
+        self._eye_btn.set_scaled_size(scale_btn_h)
+        self._eye_btn.set_overlay_visible(self._user_visible)
         self._scale_reset_btn.setFixedHeight(scale_btn_h)
         self._scale_reset_btn.setText(f"{round(s * 100)}%")
         self._scale_down_btn.setEnabled(s > MIN_UI_SCALE + 0.005)
@@ -781,6 +897,27 @@ class OverlayWindow(QWidget):
                 background-color: rgba(56, 189, 248, 45);
                 color: {COLOR_TEXT_PRIMARY};
             }}
+            QPushButton#eyeToggleBtn {{
+                background-color: rgba(56, 189, 248, 30);
+                border: 1px solid rgba(56, 189, 248, 130);
+                border-radius: {badge_radius}px;
+                padding: 0px;
+            }}
+            QPushButton#eyeToggleBtn:hover {{
+                background-color: rgba(56, 189, 248, 70);
+            }}
+            QPushButton#eyeToggleBtn[overlayHidden="true"] {{
+                background-color: rgba(244, 63, 94, 42);
+                border: 1px solid rgba(244, 63, 94, 175);
+            }}
+            QPushButton#eyeToggleBtn[overlayHidden="true"]:hover {{
+                background-color: rgba(244, 63, 94, 82);
+            }}
+            QFrame#debugBox {{
+                background-color: rgba(15, 23, 42, 185);
+                border: 1px solid rgba(244, 63, 94, 95);
+                border-radius: {self._px(6, minimum=4)}px;
+            }}
             """
         )
 
@@ -791,6 +928,9 @@ class OverlayWindow(QWidget):
         self._resize_grip.setVisible(not self._locked)
         self._sync_footer_visibility()
         self._expanded_panel.setVisible(self._expanded)
+        self.setWindowOpacity(
+            self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
+        )
         self.setCursor(
             Qt.CursorShape.ArrowCursor if self._locked else Qt.CursorShape.OpenHandCursor
         )
@@ -835,6 +975,11 @@ class OverlayWindow(QWidget):
                 self.hide()
             return
 
+        if not self._user_visible and self._locked:
+            if self.isVisible():
+                self.hide()
+            return
+
         if (
             self._last_snapshot is not None
             and self._auto_hide_in_match
@@ -848,6 +993,7 @@ class OverlayWindow(QWidget):
         if self._game_active or not self._locked:
             if not self.isVisible():
                 self.show()
+            _apply_win32_click_through(int(self.winId()), self._locked)
 
     def update_snapshot(self, snapshot: SessionSnapshot) -> None:
         """Re-render HUD text, sparkline, and recent matches from a session snapshot."""

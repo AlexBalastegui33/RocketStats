@@ -115,6 +115,8 @@ class PlaylistSessionStats:
     pending_matches: int = 0
     estimated_mmr: int | None = None
     estimated_net_delta: int | None = None
+    current_tier: int | None = None
+    current_division: int | None = None
 
     @property
     def matches_played(self) -> int:
@@ -187,6 +189,8 @@ class SkillUpdateEvent:
     mmr: int
     mu: float | None = None
     sigma: float | None = None
+    tier: int | None = None
+    division: int | None = None
     observed_delta: int | None = None
     timestamp: datetime = field(default_factory=utc_now)
     source: str = "launch_log"
