@@ -907,7 +907,7 @@ class TrackerController(QObject):
                 f"{result.mmr} (delta={result.delta}, mvp={result.is_mvp})",
                 flush=True,
             )
-            self._session.handle_skill_update(
+            updated_snap = self._session.handle_skill_update(
                 SkillUpdateEvent(
                     playlist_id=playlist_id,
                     mmr=result.mmr,
@@ -916,7 +916,8 @@ class TrackerController(QObject):
                 )
             )
             self._cancel_ocr_timers()
-            self._cancel_bridge_post_match_timer()
+            if not self._match_needs_mmr_fallback(updated_snap, playlist_id):
+                self._cancel_bridge_post_match_timer()
 
     def _on_snapshot_updated(self, snapshot: SessionSnapshot) -> None:
         self._overlay.update_snapshot(snapshot)

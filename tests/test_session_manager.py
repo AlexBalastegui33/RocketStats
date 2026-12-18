@@ -703,3 +703,50 @@ def test_estimated_mmr_uses_last_5_matches_across_sessions_per_playlist() -> Non
     assert snap_2v2_next.playlists[11].estimated_mmr == mmr + 13
     assert snap_2v2_next.matches[-1].estimated_mmr_delta == 13
     db.close()
+
+
+def test_abandoned_loss_followed_by_win_reconciles_net_zero_mmr_without_ocr(tmp_path: Path) -> None:
+    """Reproduce exact real-world flow: W (+14 -> 912), then abandoned L (delayed settle),
+    stale launch_log 912 ignored, then W (5-1), then PsyNet/Log confirms 912 (net 0 across L+W)."""
+    clock = FakeClock(datetime(2026, 12, 18, 16, 38, 0, tzinfo=timezone.utc))
+    db = TrackerDatabase(tmp_path / "abandoned_net_zero.db")
+    mgr = SessionManager(db, clock=clock)
+
+    # Match 1: W 3-1 (898 -> 912, +14)
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=898, timestamp=clock.advance(seconds=5)))
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="m1", timestamp=clock.advance(seconds=5)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=1, is_mvp=True, match_guid="m1", timestamp=clock.advance(minutes=5))
+    )
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=912, source="launch_log", timestamp=clock.advance(seconds=8)))
+
+    # Match 2: Abandoned loss via MatchDestroyed (1-4, pending)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="m2", timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="L", score_for=1, score_against=4, match_guid="m2", timestamp=clock.advance(minutes=6))
+    )
+    # Stale launch_log still reports 912 when queueing Match 3 -> MUST stay pending (single L != +0)
+    snap_after_stale = mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=912, source="launch_log", timestamp=clock.advance(seconds=28))
+    )
+    assert snap_after_stale.playlists[11].pending_matches == 1
+    assert snap_after_stale.playlists[11].wins == 1
+    assert snap_after_stale.playlists[11].losses == 1
+
+    # Match 3: W 5-1 (pending alongside Match 2 L -> mixed L + W)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="m3", timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=5, score_against=1, match_guid="m3", timestamp=clock.advance(minutes=4))
+    )
+    # Post-match PsyNet bridge (or next Launch.log) confirms MMR is still 912 (net 0 across L + W)
+    snap_final = mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=912, source="psynet_bridge", timestamp=clock.advance(seconds=15))
+    )
+    pl = snap_final.playlists[11]
+    assert pl.wins == 2
+    assert pl.losses == 1
+    assert pl.pending_matches == 0
+    assert pl.current_mmr == 912
+    assert pl.net_mmr_delta == 14
+    assert all(m.status == "reconciled" for m in snap_final.matches)
+    db.close()

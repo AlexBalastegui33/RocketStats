@@ -10,7 +10,7 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 from src.diagnostics import get_logger
-from src.models import MatchEndedEvent, MatchResult, MatchStartedEvent, utc_now
+from src.models import PLAYLISTS, MatchEndedEvent, MatchResult, MatchStartedEvent, utc_now
 
 _PLAYLIST_NAME_MAP: dict[str, int] = {
     "1v1": 10,
@@ -59,6 +59,15 @@ _MATCH_END_EVENTS = {
 _MATCH_DESTROYED_EVENTS = {
     "match_destroyed",
     "matchdestroyed",
+}
+
+_GOAL_ACTIVITY_EVENTS = {
+    "goalscored",
+    "goal_scored",
+    "goalreplaywillend",
+    "goal_replay_will_end",
+    "goalreplayend",
+    "goal_replay_end",
 }
 
 
@@ -495,7 +504,16 @@ class StatsApiSessionTracker:
         self._local_team_num: int | None = None
         self._last_playlist_id: int | None = None
         self._current_match_guid: str | None = None
+        self._match_started_real_play: bool = False
         self._emitted_end_guids: set[str] = set()
+
+    def _reset_active_match(self) -> None:
+        self._last_players = []
+        self._last_teams = []
+        self._local_team_num = None
+        self._last_playlist_id = None
+        self._current_match_guid = None
+        self._match_started_real_play = False
 
     def set_local_player_name(self, name: str) -> None:
         self._local_player_name = name.strip()
@@ -519,13 +537,24 @@ class StatsApiSessionTracker:
             event_name = event_name.split(":", 1)[1].strip()
 
         if event_name in _MATCH_START_EVENTS:
-            self._last_players = []
-            self._last_teams = []
-            self._local_team_num = None
-            self._last_playlist_id = _extract_playlist_id(merged)
-            guid = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
-            self._current_match_guid = str(guid) if guid else None
+            guid_raw = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
+            guid = str(guid_raw).strip() if guid_raw else None
+            if guid is None or guid != self._current_match_guid:
+                self._reset_active_match()
+                self._current_match_guid = guid
+            pl = _extract_playlist_id(merged)
+            if pl is not None:
+                self._last_playlist_id = pl
             return parse_stats_api_message(merged, local_player_name=self._local_player_name)
+
+        if event_name in _GOAL_ACTIVITY_EVENTS:
+            guid_raw = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
+            guid = str(guid_raw).strip() if guid_raw else None
+            if guid and not self._current_match_guid:
+                self._current_match_guid = guid
+            if self._current_match_guid and (guid is None or guid == self._current_match_guid):
+                self._match_started_real_play = True
+            return None
 
         if event_name in ("updatestate", "update_state"):
             players = _extract_players_list(merged)
@@ -540,14 +569,47 @@ class StatsApiSessionTracker:
             teams = _extract_teams_list(merged)
             if teams:
                 self._last_teams = teams
+                for t_entry in teams:
+                    if isinstance(t_entry, dict):
+                        sc = _coerce_int(
+                            t_entry.get("Score")
+                            if t_entry.get("Score") is not None
+                            else t_entry.get("score")
+                            if t_entry.get("score") is not None
+                            else t_entry.get("Goals")
+                            if t_entry.get("Goals") is not None
+                            else t_entry.get("goals")
+                        )
+                        if sc is not None and sc > 0:
+                            self._match_started_real_play = True
 
             pl = _extract_playlist_id(merged)
             if pl is not None:
                 self._last_playlist_id = pl
 
-            guid = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
-            if guid:
-                self._current_match_guid = str(guid)
+            guid_raw = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
+            if guid_raw:
+                guid_str = str(guid_raw).strip()
+                if guid_str:
+                    self._current_match_guid = guid_str
+
+            # Detect genuine match progression (clock ticked >=15s from 5:00 or overtime)
+            # so canceled matches at 5:00 are never misclassified as abandoned losses.
+            if merged.get("bOvertime") is True or merged.get("is_overtime") is True:
+                self._match_started_real_play = True
+            else:
+                time_raw = (
+                    merged.get("TimeSeconds")
+                    if merged.get("TimeSeconds") is not None
+                    else merged.get("time_seconds")
+                )
+                try:
+                    if time_raw is not None and not isinstance(time_raw, bool):
+                        time_val = float(time_raw)
+                        if 0.0 <= time_val <= 285.0:
+                            self._match_started_real_play = True
+                except (TypeError, ValueError):
+                    pass
 
             is_ended = (
                 merged.get("IsMatchEnded") is True
@@ -598,6 +660,54 @@ class StatsApiSessionTracker:
                         return None
                     self._emitted_end_guids.add(guid_key)
             return evt
+
+        if event_name in _MATCH_DESTROYED_EVENTS:
+            destroyed_raw = (
+                merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
+            )
+            destroyed_guid = str(destroyed_raw).strip() if destroyed_raw else ""
+            guid_key = destroyed_guid
+            playlist_id = self._last_playlist_id
+            had_real_play = self._match_started_real_play
+            saved_teams = list(self._last_teams)
+            saved_local_team = self._local_team_num
+
+            self._reset_active_match()
+
+            # Early leave / abandon after a teammate rage-quit fires MatchDestroyed
+            # without MatchEnded. Record it as a Loss only for real ranked matches
+            # (non-empty MatchGuid, ranked playlist 10/11/13, and actual play elapsed).
+            if (
+                guid_key
+                and guid_key not in self._emitted_end_guids
+                and had_real_play
+                and playlist_id in PLAYLISTS
+            ):
+                self._emitted_end_guids.add(guid_key)
+                score_payload: dict[str, Any] = {}
+                if saved_teams:
+                    score_payload["Teams"] = saved_teams
+                if saved_local_team is not None:
+                    score_payload["LocalTeamNum"] = saved_local_team
+                score_for, score_against, _inferred = _extract_scores_and_result(score_payload)
+                get_logger().info(
+                    "[StatsAPI] Abandono/salida anticipada detectada en MatchDestroyed "
+                    "(pl=%d score=%d-%d guid=%s) -> registrando como derrota (L).",
+                    playlist_id,
+                    score_for,
+                    score_against,
+                    guid_key,
+                )
+                return MatchEndedEvent(
+                    playlist_id=playlist_id,
+                    result="L",
+                    score_for=score_for,
+                    score_against=score_against,
+                    match_guid=guid_key,
+                    is_mvp=False,
+                    timestamp=utc_now(),
+                )
+            return None
 
         return None
 

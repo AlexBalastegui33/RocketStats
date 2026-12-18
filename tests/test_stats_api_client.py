@@ -376,3 +376,108 @@ def test_stats_api_decodes_double_encoded_json_string_data() -> None:
     assert end.score_for == 5
     assert end.score_against == 2
     assert end.is_mvp is True
+
+
+def test_match_destroyed_early_leave_records_ranked_loss_and_guards_canceled_casual() -> None:
+    """Leaving mid-match after a teammate rage-quit (MatchDestroyed without MatchEnded)
+    must register as a ranked Loss while ignoring canceled 5:00 matches, Casual, and Free Play."""
+    tracker = StatsApiSessionTracker(local_player_name="AdriBalastegui11")
+
+    # 1) Real ranked 2v2 match where teammate rage-quits and player leaves mid-game
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"D39F1D28"}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"D39F1D28","PlaylistId":11,"TimeSeconds":142,'
+                '"Teams":[{"TeamNum":0,"Score":1},{"TeamNum":1,"Score":4}],'
+                '"Players":[{"Name":"AdriBalastegui11","TeamNum":0,"Score":210}]}'
+            ),
+        }
+    )
+    tracker.process_message({"Event": "GoalReplayEnd", "Data": '{"MatchGuid":"D39F1D28"}'})
+    abandoned = tracker.process_message(
+        {"Event": "MatchDestroyed", "Data": '{"MatchGuid":"D39F1D28"}'}
+    )
+    assert isinstance(abandoned, MatchEndedEvent)
+    assert abandoned.playlist_id == 11
+    assert abandoned.result == "L"
+    assert abandoned.score_for == 1
+    assert abandoned.score_against == 4
+    assert abandoned.is_mvp is False
+    assert abandoned.match_guid == "D39F1D28"
+
+    # 2) Abandoning even while leading on goals still counts as a Loss in Ranked
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"LEAD-QUIT"}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"LEAD-QUIT","PlaylistId":11,"TimeSeconds":190,'
+                '"Teams":[{"TeamNum":0,"Score":2},{"TeamNum":1,"Score":1}],'
+                '"Players":[{"Name":"AdriBalastegui11","TeamNum":0,"Score":400}]}'
+            ),
+        }
+    )
+    abandoned_lead = tracker.process_message(
+        {"Event": "MatchDestroyed", "Data": '{"MatchGuid":"LEAD-QUIT"}'}
+    )
+    assert isinstance(abandoned_lead, MatchEndedEvent)
+    assert abandoned_lead.result == "L"
+    assert abandoned_lead.score_for == 2
+    assert abandoned_lead.score_against == 1
+
+    # 3) Guard: Canceled match at 5:00 (0-0, clock never ticked past 4:45) -> MUST NOT record loss
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"CANCEL-500"}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"CANCEL-500","PlaylistId":11,"TimeSeconds":300,'
+                '"Teams":[{"TeamNum":0,"Score":0},{"TeamNum":1,"Score":0}],'
+                '"Players":[{"Name":"AdriBalastegui11","TeamNum":0,"Score":0}]}'
+            ),
+        }
+    )
+    assert (
+        tracker.process_message({"Event": "MatchDestroyed", "Data": '{"MatchGuid":"CANCEL-500"}'})
+        is None
+    )
+
+    # 4) Guard: Casual Doubles (PlaylistId=2) leave -> MUST NOT record ranked loss
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"CASUAL-1"}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"CASUAL-1","PlaylistId":2,"TimeSeconds":120,'
+                '"Teams":[{"TeamNum":0,"Score":1},{"TeamNum":1,"Score":3}]}'
+            ),
+        }
+    )
+    assert (
+        tracker.process_message({"Event": "MatchDestroyed", "Data": '{"MatchGuid":"CASUAL-1"}'})
+        is None
+    )
+
+    # 5) Guard: Normal MatchEnded followed by MatchDestroyed -> MUST NOT double-emit a loss
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"NORMAL-1"}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"NORMAL-1","PlaylistId":11,"TimeSeconds":0,'
+                '"Teams":[{"TeamNum":0,"Score":3},{"TeamNum":1,"Score":1}],'
+                '"Players":[{"Name":"AdriBalastegui11","TeamNum":0,"Score":500}]}'
+            ),
+        }
+    )
+    win_evt = tracker.process_message(
+        {"Event": "MatchEnded", "Data": '{"MatchGuid":"NORMAL-1","WinnerTeamNum":0}'}
+    )
+    assert isinstance(win_evt, MatchEndedEvent)
+    assert win_evt.result == "W"
+    assert (
+        tracker.process_message({"Event": "MatchDestroyed", "Data": '{"MatchGuid":"NORMAL-1"}'})
+        is None
+    )

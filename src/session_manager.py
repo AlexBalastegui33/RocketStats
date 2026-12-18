@@ -667,16 +667,28 @@ class SessionManager:
                     else bounds[1]
                 )
                 if baseline is not None and new_mmr == baseline:
-                    # Stale/duplicate MMR report after an instant leave: do NOT record a false +0.
-                    get_logger().info(
-                        "[Session] MMR repetido (%d) para pl=%d con %d partido(s) pendiente(s) -> ignorado (sin falso +0)",
-                        new_mmr,
-                        pid,
-                        len(pending),
+                    has_wins = any(m.result == "W" for m in pending)
+                    has_losses = any(m.result == "L" for m in pending)
+                    after_last_match = (ts - pending[-1].played_at) >= timedelta(seconds=3)
+                    # When pending contains BOTH wins and losses (e.g. an abandoned loss followed
+                    # by a win), a net-zero MMR change (912 -> 912) is genuine rather than stale.
+                    allow_net_zero = (
+                        has_wins
+                        and has_losses
+                        and after_last_match
+                        and event.source != "launch_log_seed"
                     )
-                    self._last_activity_at = ts
-                    self._db.update_session_activity(self._session_id, ts)
-                    return self.get_snapshot()
+                    if not allow_net_zero:
+                        # Stale/duplicate MMR report after an instant leave: do NOT record a false +0.
+                        get_logger().info(
+                            "[Session] MMR repetido (%d) para pl=%d con %d partido(s) pendiente(s) -> ignorado (sin falso +0)",
+                            new_mmr,
+                            pid,
+                            len(pending),
+                        )
+                        self._last_activity_at = ts
+                        self._db.update_session_activity(self._session_id, ts)
+                        return self.get_snapshot()
 
                 if baseline is not None:
                     self._reconcile_pending_matches(
