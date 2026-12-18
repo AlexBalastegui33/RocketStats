@@ -8,6 +8,7 @@ Supports Word-style independent resizing in F9 edit mode:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import lru_cache
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
@@ -525,6 +526,8 @@ class RankViewerWindow(QWidget):
         self._auto_hide_in_match = auto_hide_in_match
         self._simulate_mode = bool(simulate_mode)
         self._game_active = True
+        self._game_minimized = False
+        self._on_shown_callback: Callable[[], None] | None = None
         self._is_searching = False
         self._is_post_match = False
         self._drag_offset: QPoint | None = None
@@ -786,6 +789,16 @@ class RankViewerWindow(QWidget):
         self._game_active = active
         self._apply_visibility()
 
+    def set_game_minimized(self, minimized: bool) -> None:
+        new_val = bool(minimized)
+        if self._game_minimized == new_val:
+            return
+        self._game_minimized = new_val
+        self._apply_visibility()
+
+    def set_on_shown_callback(self, callback: Callable[[], None] | None) -> None:
+        self._on_shown_callback = callback
+
     def update_snapshot(self, snapshot: SessionSnapshot) -> None:
         """Update division ladder from the active playlist's current/estimated MMR."""
         self._last_snapshot = snapshot
@@ -922,7 +935,7 @@ class RankViewerWindow(QWidget):
             self._ensure_within_screen_bounds()
 
     def _should_show_when_locked(self) -> bool:
-        if not self._game_active or not self._user_visible:
+        if not self._game_active or self._game_minimized or not self._user_visible:
             return False
         if self._simulate_mode:
             return True
@@ -953,9 +966,12 @@ class RankViewerWindow(QWidget):
                 self.hide()
             return
 
-        if not self.isVisible():
+        was_visible = self.isVisible()
+        if not was_visible:
             self.show()
         _apply_win32_click_through(int(self.winId()), True)
+        if not was_visible and self._on_shown_callback is not None:
+            self._on_shown_callback()
 
     def _ensure_within_screen_bounds(self) -> None:
         screen = self.screen()

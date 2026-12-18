@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -411,6 +412,8 @@ class OverlayWindow(QWidget):
         self._debug_mode = debug_mode
         self._debug_issues: list[str] = []
         self._game_active = True
+        self._game_minimized = False
+        self._on_shown_callback: Callable[[], None] | None = None
         self._drag_offset: QPoint | None = None
         self._preferred_pos = QPoint(x, y)
         self._last_snapshot: SessionSnapshot | None = None
@@ -768,6 +771,18 @@ class OverlayWindow(QWidget):
         self._game_active = active
         self._apply_visibility()
 
+    def set_game_minimized(self, minimized: bool) -> None:
+        """Temporarily hide locked overlay while Rocket League is minimized/hidden."""
+        new_val = bool(minimized)
+        if self._game_minimized == new_val:
+            return
+        self._game_minimized = new_val
+        self._apply_visibility()
+
+    def set_on_shown_callback(self, callback: Callable[[], None] | None) -> None:
+        """Optional hook invoked right after `show()` to sync Z-order immediately."""
+        self._on_shown_callback = callback
+
     def _refresh_visual_mode(self) -> None:
         s = self._scale
         if self._locked:
@@ -970,7 +985,7 @@ class OverlayWindow(QWidget):
         self._footer_bar.setVisible(show_restore or not self._locked)
 
     def _apply_visibility(self) -> None:
-        if not self._game_active and self._locked:
+        if (not self._game_active or self._game_minimized) and self._locked:
             if self.isVisible():
                 self.hide()
             return
@@ -991,9 +1006,12 @@ class OverlayWindow(QWidget):
             return
 
         if self._game_active or not self._locked:
-            if not self.isVisible():
+            was_visible = self.isVisible()
+            if not was_visible:
                 self.show()
             _apply_win32_click_through(int(self.winId()), self._locked)
+            if not was_visible and self._on_shown_callback is not None:
+                self._on_shown_callback()
 
     def update_snapshot(self, snapshot: SessionSnapshot) -> None:
         """Re-render HUD text, sparkline, and recent matches from a session snapshot."""

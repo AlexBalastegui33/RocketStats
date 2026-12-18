@@ -33,10 +33,10 @@ def _get_window_title(hwnd: int) -> str:
     return buf.value
 
 
-def is_rocket_league_running() -> bool:
-    """Return True if a Rocket League game window is currently open on Windows."""
+def find_rocket_league_hwnd() -> int | None:
+    """Return the Win32 HWND of the Rocket League game window, or None if not running."""
     if sys.platform != "win32":
-        return False
+        return None
 
     user32 = ctypes.windll.user32
     user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
@@ -45,23 +45,30 @@ def is_rocket_league_running() -> bool:
     # Fast O(1) path: Unreal Engine 3 window class used by Rocket League.
     hwnd = user32.FindWindowW(_UE3_CLASS_NAME, None)
     if hwnd:
-        if is_rocket_league_title(_get_window_title(int(hwnd))):
-            return True
+        hwnd_int = int(hwnd)
+        if is_rocket_league_title(_get_window_title(hwnd_int)):
+            return hwnd_int
 
     # Safe fallback: scan visible top-level windows for the exact Rocket League title.
-    found = False
+    found_hwnd: int | None = None
     enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, wintypes.LPARAM)
 
     def _callback(win_hwnd: int, _lparam: int) -> bool:
-        nonlocal found
+        nonlocal found_hwnd
         if user32.IsWindowVisible(ctypes.c_void_p(win_hwnd)):
-            if is_rocket_league_title(_get_window_title(int(win_hwnd))):
-                found = True
+            hwnd_int = int(win_hwnd)
+            if is_rocket_league_title(_get_window_title(hwnd_int)):
+                found_hwnd = hwnd_int
                 return False  # Stop enumeration immediately.
         return True
 
     user32.EnumWindows(enum_proc_type(_callback), 0)
-    return found
+    return found_hwnd
+
+
+def is_rocket_league_running() -> bool:
+    """Return True if a Rocket League game window is currently open on Windows."""
+    return find_rocket_league_hwnd() is not None
 
 
 class GamePresenceWatcher(QObject):

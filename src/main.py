@@ -54,6 +54,7 @@ from src.system.update_checker import (
     check_for_updates,
     find_local_installer,
 )
+from src.system.window_zorder import OverlayZOrderController
 from src.ui.bridge_dialog import BridgeSettingsDialog
 from src.ui.hotkeys import GlobalHotkeyManager
 from src.ui.overlay_window import OverlayWindow
@@ -185,6 +186,14 @@ class TrackerController(QObject):
         self._api_worker: StatsApiClientWorker | None = None
         self._simulator: SimulatorCollector | None = None
         self._game_watcher: GamePresenceWatcher | None = None
+        self._zorder_controller = OverlayZOrderController(
+            get_overlay_windows=lambda: [self._overlay, self._rank_overlay],
+            is_force_topmost=lambda: not self._overlay.is_locked,
+            on_game_minimized_changed=self._on_game_minimized_changed,
+            parent=self,
+        )
+        self._overlay.set_on_shown_callback(self._zorder_controller.sync_now)
+        self._rank_overlay.set_on_shown_callback(self._zorder_controller.sync_now)
 
         self._connect_signals()
         self._tray.show()
@@ -250,6 +259,10 @@ class TrackerController(QObject):
         self._tray.quit_requested.connect(self._app.quit)
 
     # ---- Sleep <-> Active lifecycle (Option A) ----
+    def _on_game_minimized_changed(self, minimized: bool) -> None:
+        self._overlay.set_game_minimized(minimized)
+        self._rank_overlay.set_game_minimized(minimized)
+
     def _on_game_started(self) -> None:
         get_logger().info("[Controller] Rocket League detectado -> activando overlay y nueva sesión.")
         print("[RocketStats] Rocket League detectado -> iniciando nueva sesión y activando overlay.", flush=True)
@@ -281,11 +294,15 @@ class TrackerController(QObject):
 
         snapshot = self._session.get_snapshot()
         self._overlay.update_snapshot(snapshot)
+        self._overlay.set_game_minimized(False)
         self._overlay.set_game_active(True)
         self._rank_overlay.update_snapshot(snapshot)
         self._rank_overlay.set_searching(False)
         self._rank_overlay.set_post_match(False)
+        self._rank_overlay.set_game_minimized(False)
         self._rank_overlay.set_game_active(True)
+        if not self._simulate and not self._always_show:
+            self._zorder_controller.start()
         self._tray.set_game_active(True, simulate_mode=self._simulate)
         self._sync_tray(snapshot)
 
@@ -302,13 +319,16 @@ class TrackerController(QObject):
 
         # Release global hotkeys while Rocket League is closed so F8/F9/F10 stay free
         # for PyCharm and other desktop apps.
+        self._zorder_controller.stop()
         self._unregister_hotkeys()
         self._stop_collectors()
         self._session.on_game_closed()
 
+        self._overlay.set_game_minimized(False)
         self._overlay.set_game_active(False)
         self._rank_overlay.set_searching(False)
         self._rank_overlay.set_post_match(False)
+        self._rank_overlay.set_game_minimized(False)
         self._rank_overlay.set_game_active(False)
         self._tray.set_game_active(False, simulate_mode=self._simulate)
         self._sync_tray(self._session.get_snapshot())
@@ -916,6 +936,7 @@ class TrackerController(QObject):
         self._config.expanded = new_state
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
+        self._zorder_controller.sync_now()
 
     def toggle_locked(self) -> None:
         new_state = not self._overlay.is_locked
@@ -935,6 +956,7 @@ class TrackerController(QObject):
         )
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
+        self._zorder_controller.sync_now()
 
     def set_auto_hide(self, enabled: bool) -> None:
         self._config.auto_hide_in_match = enabled
@@ -942,6 +964,7 @@ class TrackerController(QObject):
         self._rank_overlay.set_auto_hide(enabled)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
+        self._zorder_controller.sync_now()
 
     def set_scoreboard_ocr_enabled(self, enabled: bool) -> None:
         self._config.scoreboard_ocr_enabled = enabled
@@ -949,12 +972,14 @@ class TrackerController(QObject):
             self._cancel_ocr_timers()
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
+        self._zorder_controller.sync_now()
 
     def set_debug_mode(self, enabled: bool) -> None:
         self._config.debug_mode = enabled
         self._overlay.set_debug_mode(enabled)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
+        self._zorder_controller.sync_now()
 
     def set_start_with_windows(self, enabled: bool) -> None:
         ok = set_autostart(enabled)
@@ -1032,6 +1057,7 @@ class TrackerController(QObject):
         self._session.set_auto_detect_playlist(True)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
+        self._zorder_controller.sync_now()
 
     def _on_manual_playlist_selected(self, playlist_id: int) -> None:
         self._config.auto_detect_playlist = False
