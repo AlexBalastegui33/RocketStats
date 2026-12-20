@@ -1,60 +1,113 @@
-# RocketStats (`v0.3`) — Rocket League Session Tracker Overlay (EAC-Safe)
+# RocketStats (`v0.5.1`) — Rocket League Overlays & Desktop Analytics (EAC-Safe)
 
-Overlay minimalista, ultraligero, **100 % portátil** y **100 % compatible con Easy Anti-Cheat (EAC)** para hacer seguimiento en tiempo real de tu MMR, racha, historial de partidos y MVPs en sesiones competitivas de Rocket League en Windows.
+Suite minimalista, ultraligera, **100 % portátil** y **100 % compatible con Easy Anti-Cheat (EAC)** para Windows que combina **3 overlays en tiempo real**, una **aplicación desktop de analítica histórica** y un **bridge privado de MMR en Go (`server-go/`)** para hacer seguimiento completo de tu MMR, rangos, sesiones, partidos y rivales/compañeros en Rocket League.
 
 ---
 
 ## Tutorial de instalación (Windows — 100 % portátil)
 
-No necesitas instalar Python ni usar la terminal. Todos los archivos del programa y tus datos personales viven dentro de la carpeta que elijas.
+No necesitas instalar Python ni usar la terminal. Todos los archivos del programa y tus datos personales viven dentro de la carpeta portátil que elijas.
 
 ### 1. Descarga el instalador
 Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
-- **[Descargar RocketStatsInstaller.exe (v0.3)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
+- **[Descargar RocketStatsInstaller.exe (v0.5.1)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
 
 ### 2. Instala en una carpeta portátil
 1. Ejecuta **`RocketStatsInstaller.exe`**.
-   - *Nota de Windows SmartScreen:* Al ser una app independiente sin firma comercial, Windows puede mostrar *"Windows protegió su PC"*. Pulsa **Más información → Ejecutar de todas formas**.
-2. Elige la carpeta donde quieras guardar el programa (por ejemplo `Documentos\RocketStats` o `Escritorio\RocketStats`).
-3. Pulsa **Instalar ahora**. El instalador descargará los archivos necesarios y creará la carpeta portátil.
-4. Al terminar, marca **Abrir RocketStats ahora** (o abre `RocketStats.exe` dentro de esa carpeta).
+   - *Nota de Windows SmartScreen:* Al ser una aplicación independiente sin firma comercial de código, Windows puede mostrar *"Windows protegió su PC"*. Pulsa **Más información → Ejecutar de todas formas**.
+2. Elige la carpeta base donde quieras instalarlo (por ejemplo `Documentos` o `Escritorio`):
+   - El instalador creará automáticamente una subcarpeta **`RocketStats\`** dentro de la ubicación elegida (salvo que la carpeta seleccionada ya se llame `RocketStats`, en cuyo caso instala/actualiza directamente ahí).
+3. Pulsa **Instalar ahora**. El instalador descargará el paquete portátil y preparará todo automáticamente.
+4. Al terminar, marca **Abrir RocketStats ahora** (o ejecuta `RocketStats.exe` dentro de esa carpeta).
 
 > **Estructura portátil:**
 > ```text
-> <TuCarpeta>/
+> <TuCarpeta>/RocketStats/
 > ├── RocketStats.exe      ← Ejecutable principal (sin consola)
-> ├── src/                 ← Código Python editable
-> ├── assets/ranks/        ← Iconos de rangos y tabla de MMR (`thresholds.json`)
+> ├── src/                 ← Código Python editable (actualizable en ~1 s)
+> ├── assets/ranks/        ← 23 iconos oficiales de rangos y tabla de MMR (`thresholds.json`)
 > ├── _internal/           ← Runtime embebido (Python + PySide6)
-> ├── version.json         ← Versión instalada (v0.3)
-> ├── config.json          ← Se crea en el 1.er arranque (tu configuración)
-> ├── data/tracker.db      ← Se crea en el 1.er arranque (tu base de datos de MMR)
+> ├── version.json         ← Versión instalada (`v0.5.1`)
+> ├── config.json          ← Se crea en el 1.er arranque (tu configuración y posiciones)
+> ├── data/tracker.db      ← Se crea en el 1.er arranque (tu histórico SQLite de MMR, partidos y H2H)
 > └── logs/rocketstats.log ← Se crea en el 1.er arranque (logs de diagnóstico)
 > ```
 
 ### 3. Configuración inicial (1.er arranque)
-La primera vez que abras `RocketStats.exe`, aparecerá una ventana rápida de configuración inicial con 2 casillas:
-1. **Activar Stats API de Rocket League (`TAStatsAPI.ini`)** — *Déjala marcada.* Configura automáticamente el archivo oficial de Rocket League para detectar inicio/fin de partido, marcador y MVP.
-2. **Iniciar RocketStats con Windows** — *Opcional (recomendada).* Arranca en modo dormido en la bandeja del sistema (~0 % CPU) y aparece automáticamente al abrir Rocket League.
+La primera vez que abras `RocketStats.exe`, aparecerá un asistente rápido con 2 opciones:
+1. **Activar Stats API de Rocket League (`TAStatsAPI.ini`)** — *Déjala marcada.* Configura automáticamente el archivo oficial de Rocket League para detectar inicio/fin de partido, marcador, MVP, lobby y kickoff.
+2. **Iniciar RocketStats con Windows** — *Opcional (recomendada).* Arranca dormido en la bandeja del sistema (~0 % CPU) y se activa automáticamente al abrir Rocket League.
 
 Pulsa **Guardar y empezar**.
-- **No necesitas escribir tu nombre de usuario:** RocketStats detecta tu nick automáticamente la primera vez que abras Rocket League.
-- Si ya tenías Rocket League abierto durante la instalación, **ciérralo y vuelve a abrirlo una vez** para que cargue `TAStatsAPI.ini` y detecte tu usuario.
+- **Detección automática:** No necesitas escribir tu nombre de usuario ni tu Steam/Epic ID; RocketStats los detecta automáticamente desde `Launch.log` al abrir Rocket League.
+- Si ya tenías Rocket League abierto durante la instalación, **ciérralo y vuelve a abrirlo una vez** para que cargue `TAStatsAPI.ini`.
 
 ### 4. Configura Rocket League en Sin bordes (Borderless)
-Al ser un overlay externo **100 % EAC-Safe** (sin inyectar DirectX en el juego), necesita que Rocket League esté en modo ventana sin bordes para poder mostrarse por encima:
+Al ser un conjunto de overlays externos **100 % EAC-Safe** (sin inyectar DirectX en el juego), necesita que Rocket League esté en modo ventana sin bordes:
 1. En **Rocket League → Ajustes → Vídeo**, selecciona **Sin bordes (Borderless)**.
 2. *(Recomendado en Windows 11)* Abre **Configuración → Sistema → Pantalla → Gráficos → Cambiar la configuración de gráficos predeterminada** y activa:
    - **Optimizaciones para juegos en ventana** (*Optimizations for windowed games*).
    - **Frecuencia de actualización variable (VRR)** si tu monitor es compatible.
 
-Esto habilita el *flip model* moderno de DXGI en Windows 11, logrando una latencia prácticamente idéntica a Pantalla Completa Exclusiva mientras mantienes overlays externos EAC-Safe visibles.
+Esto habilita el *flip model* moderno de DXGI en Windows 11, manteniendo una latencia prácticamente idéntica a Pantalla Completa Exclusiva mientras los overlays externos permanecen visibles.
 
-### 5. Cómo actualizar en el futuro (sin perder tus datos)
-- **Comprobar desde la app:** Haz clic derecho en el icono de **RocketStats** en la bandeja del sistema (junto al reloj de Windows) → **Configuración → Comprobar actualizaciones...**.
-- **Actualizar:** Abre **`RocketStatsInstaller.exe`** apuntando a tu misma carpeta y pulsa **Actualizar ahora**.
-  - Si la actualización solo trae mejoras de código (`src/`), descarga únicamente **`RocketStats-src.zip`** (~70 KB, tarda 1 segundo).
-  - **Tus datos están siempre a salvo:** el instalador/actualizador **nunca descarga ni modifica `data/tracker.db`, `logs/` ni `config.json`**.
+### 5. Actualizaciones automáticas (sin perder tus datos)
+- **Aviso automático al iniciar:** Al abrir RocketStats, comprueba en segundo plano si existe una nueva versión en GitHub Releases y te pregunta si quieres actualizar directamente.
+- **Actualización directa (`--auto-update`):** Si aceptas (o pulsas **Bandeja → Configuración → Comprobar actualizaciones...**), lanza `RocketStatsInstaller.exe` automáticamente sobre tu carpeta actual sin volver a pedir ubicación.
+- **Descarga ultrarrápida y segura:** Cuando solo cambia código en `src/`, descarga únicamente **`RocketStats-src.zip`** (~500 KB, tarda unos segundos) y **nunca toca `data/tracker.db`, `logs/` ni `config.json`**.
+
+---
+
+## Características (`v0.5.1`)
+
+### 1. Tres overlays independientes (EAC-Safe y Z-order inteligente)
+Todos los overlays comparten **control de Z-order inteligente**: se mantienen siempre por encima de Rocket League mientras juegas, pero **nunca tapan otras aplicaciones** (navegador, Discord, etc.) si cambias de ventana o haces Alt+Tab, y se ocultan al minimizar el juego.
+
+- **Overlay de Sesión y MMR (`src/ui/overlay_window.py`)**:
+  - **Modo compacto (por defecto):** `[2v2] 1388 (+18)  •  5W - 3L  •  Racha: 3W` (más aviso `F10: restaurar` antes del 1.er partido si hay sesión anterior recuperable).
+  - **Modo expandido (`F8`):** Resumen de sesión con MVPs (`★`), selector de playlist (`2v2`, `3v3`, `1v1`), gráfica *sparkline* de MMR con tintado sutil por rango, historial reciente de partidos y pie opcional de depuración (**Bandeja → Configuración → Modo Debug**).
+  - **Seguimiento preciso y tolerante a abandonos:**
+    - MMR estimado al instante (`≈`) tras acabar un partido, reemplazado automáticamente por el MMR exacto al llegar la confirmación de `Launch.log`, el bridge de PsyNet o el OCR opcional del marcador.
+    - Detecta derrotas por abandono / *rage quit* (`MatchDestroyed`), reintenta automáticamente contra el bridge cada **2 minutos** si un partido queda pendiente y reparte de forma realista lotes mixtos (`W + L`) manteniendo la suma exacta de MMR.
+- **Overlay vertical de Rango y División (`src/ui/rank_viewer_window.py`)**:
+  - Muestra MMR actual, rango/división, barra vertical de progreso y puntos exactos para subir (`+X`) o bajar (`-X`) usando los 23 iconos oficiales y las tablas de Rocket League Tracker (`assets/ranks/thresholds.json`).
+  - Redimensionado independiente estilo Word en **`F9`** (ancho para escala de iconos/fuente, alto para longitud de la barra, esquinas para ambos) con ajuste al ras del borde de pantalla (0 px).
+  - Reglas de visibilidad configurables desde **`F9`**: **Buscando**, **Fin** de partida o **Siempre**, desapareciendo automáticamente al salir al menú principal.
+- **Overlay pre-kickoff de Rivales y Compañeros (`src/ui/lobby_history_window.py`)**:
+  - Aparece al comenzar cada partido separado en **TU EQUIPO** (oculto en 1v1) y **RIVALES**.
+  - Muestra exclusivamente el historial relevante al rol actual de cada jugador (`Nx · W-L (%)` y último marcador, o `Nuevo` si es la primera vez).
+  - Desaparece automáticamente con un **fade-out suave (450 ms)** al terminar la cuenta atrás hacia el kickoff.
+  - Configurable desde **`F9`**: posición, escala, botón del ojo y casilla **"Solo si conozco a alguien del lobby"**.
+- **Control total en `F9`:** Desbloquea los 3 overlays a la vez para moverlos, escalarlos y activar/ocultar cada uno individualmente con el **botón del ojo**.
+
+### 2. Aplicación Desktop de Estadísticas (`src/ui/dashboard_window.py`)
+Accesible desde la bandeja del sistema (**Abrir panel de estadísticas**) o ejecutando `RocketStats.exe --dashboard`, con diseño minimalista oscuro, insignia sutil de versión junto al título y **menú lateral desplegable (`☰`)** extensible para herramientas:
+
+- **Resumen y MMR**:
+  - Tarjeta principal con último MMR registrado, icono de rango, barra de progreso hacia la siguiente división, máximo histórico y winrate acumulado.
+  - Tarjetas resumen del cambio de MMR en **Último día (24 h)**, **Última semana (7 días)** y **Último mes (30 días)**.
+  - **Gráfica histórica interactiva de MMR por rango** con franjas suaves acordes al color de cada rango, líneas discontinuas de división, filtro temporal (`7D`, `30D`, `90D`, `Todo`) y tarjeta flotante oscura al pasar el ratón.
+  - **Calendario mensual interactivo** de tamaño fijo (con delta neto por día y clic para filtrar) junto al historial completo de partidos.
+- **Rivales y Compañeros (H2H)**:
+  - Resumen de jugadores registrados, jugador más frecuente, rival más repetido y compañero más repetido.
+  - Buscador (por nickname actual, nicknames anteriores o ID) y filtros por rol (**Todos / Rivales / Compañeros**) y modo (**Todas / 2v2 / 3v3 / 1v1**).
+  - Tabla ordenada por número de veces cruzado con columnas **H2H Rival** y **H2H Comp.**.
+  - Panel derecho de detalle con el nombre actual, nicknames previos, récords H2H separados (**Como rival** y **Como compañero**) e historial cronológico de partidos contra/con ese jugador.
+
+### 3. Persistencia local SQLite (`data/tracker.db`)
+Toda tu información se guarda localmente en SQLite:
+- `sessions`, `session_playlists`, `matches` (incluyendo `is_mvp` y `match_guid`) y `mmr_history`.
+- `players` (identificados por `player_id`, actualizando siempre `last_nickname` y guardando `previous_nicknames`) y `player_encounters` (relación `teammate`/`opponent`, playlist, resultado `W`/`L` y marcador).
+
+### 4. Modo residente en reposo y sesiones inteligentes
+- **~0 % CPU sin juego:** Mientras Rocket League está cerrado permanece en la bandeja del sistema sin hilos de captura, sin polling de disco ni atajos globales ocupados.
+- **Sesión automática + Restaurar (`F10`):** Al abrir Rocket League abre una sesión nueva en modo compacto y consulta tu MMR inicial; si cerraste el juego por error, puedes pulsar **`F10`** antes del 1.er partido para restaurar la sesión anterior.
+
+### 5. Bridge privado de MMR en Go (`server-go/`)
+Microservicio HTTP ligero y desacoplado escrito en Go puro (`CGO_ENABLED=0`, pensado para Oracle Cloud ARM64 detrás de Caddy con HTTPS) para consultar el MMR real en PsyNet mediante una única cuenta secundaria:
+- Cola secuencial estricta (1 worker, sin ráfagas, intervalo mínimo configurable), caché corta en memoria con TTL, circuit breaker ante rate limits y lista blanca de jugadores (`allowed_players.txt`) recargable en caliente.
+- **Auto-actualización ante parches de Rocket League:** si PsyNet devuelve `VersionMismatch`, consulta automáticamente `dank/rlapi` en GitHub para actualizar la versión/FeatureSet y reintenta cada 2 horas hasta resolverse.
+- Consulta la guía completa en [`server-go/README.md`](server-go/README.md).
 
 ---
 
@@ -62,30 +115,9 @@ Esto habilita el *flip model* moderno de DXGI en Windows 11, logrando una latenc
 
 - **Sin lectura ni inyección de memoria** en `RocketLeague.exe`.
 - **Sin BakkesMod, sin hooks de DirectX y sin hooks de teclado de bajo nivel** (`SetWindowsHookEx` / librería `keyboard`).
-- Ventana externa independiente de Windows siempre encima, transparente y *click-through* (`Qt.WindowTransparentForInput` + `WS_EX_TRANSPARENT`).
-- Atajos globales mediante la API nativa de Windows **`RegisterHotKey`** (`ctypes` + `QAbstractNativeEventFilter`), sin requerir permisos de administrador.
-- Fuentes de datos pasivas y oficiales: lectura incremental de `Launch.log`, cliente TCP local de la Stats API oficial (`TAStatsAPI.ini` en `127.0.0.1:49123`) y confirmación opcional ligera por OCR nativo de Windows (`Windows.Media.Ocr`) **únicamente en el marcador post-partido** (nunca en menús).
-
----
-
-## Características (`v0.3`)
-
-- **Overlay vertical de Rango y División (estilo RankViewer):** Muestra tu MMR actual, rango/división, barra de progreso vertical y exactamente cuántos puntos te faltan para subir (`+X`) o bajar (`-X`) de división con los 23 iconos oficiales de Rocket League y tablas reales de Rocket League Tracker (`assets/ranks/thresholds.json`).
-  - Redimensionado independiente estilo Word en **`F9`** (bordes laterales para escala de iconos/texto, bordes superior/inferior para longitud de barra y esquinas para ambos) con ajuste magnético al ras del borde de pantalla (0 px).
-  - Visibilidad inteligente configurable desde **`F9`** (**Buscando**, **Fin** de partida o **Siempre**), ocultándose automáticamente al instante al volver al menú principal (`MatchDestroyed` vía Stats API + respaldo en `Launch.log`).
-  - Botón de ojo en **`F9`** para ocultar/mostrar individualmente cada overlay (MMR y Rango).
-- **Integración con Bridge privado de MMR (`server-go`):** Consulta tu MMR real al abrir Rocket League (para mostrar el último modo jugado desde el primer segundo) y como respaldo tras cada partida si `Launch.log`/OCR no lo confirman. Incluye lista blanca editable en caliente (`allowed_players.txt`) en el servidor Go y pie de depuración opcional en `F8` (**Bandeja → Configuración → Modo Debug**).
-- **Seguimiento independiente por playlist:** Ranked 2v2 (`11`), Ranked 3v3 (`13`) y Ranked 1v1 (`10`), conservando MMR inicial, MMR actual, delta neto, W/L, % de victoria, **partidos con MVP (`★`)** y racha activa por separado sin mezclar playlists.
-- **MMR estimado al instante (`≈`) + confirmación exacta:** Al acabar cada partido muestra al momento el MMR estimado (`≈+9` / `≈-9`) y lo sustituye automáticamente por el MMR exacto en cuanto llega la confirmación del marcador post-partido (OCR ligero opcional) o de `Launch.log` al volver a buscar cola (incluso tras *Instant Leave* / Forfeit, sin falsos `+0`).
-- **Detección automática de usuario:** Identifica tu nombre visible de Rocket League al iniciar el juego sin configuración manual.
-- **Modo residente en reposo (~0 % CPU sin juego):** Permanece dormido en la bandeja del sistema sin hilos de fondo, sin polling de disco, sin sockets ni atajos ocupados mientras Rocket League está cerrado. Al abrir Rocket League, arranca automáticamente una **nueva sesión en modo compacto** y muestra el overlay; al cerrar el juego, vuelve a reposo.
-- **Restaurar última sesión (`F10`):** Si cerraste Rocket League sin querer o crasheó, puedes pulsar **`F10`** (o desde la bandeja) para recuperar la sesión anterior. En cuanto empiece el 1.er partido de la nueva sesión, la restauración queda bloqueada definitivamente.
-- **HUD minimalista con 2 modos:**
-  - **Compacto (por defecto):** `[2v2] 1633 (+18)  •  5W - 3L  •  Racha: 3W` (más aviso `F10: restaurar` solo antes del 1.er partido si existe sesión previa).
-  - **Expandido (`F8`):** Resumen de sesión (con contador de MVPs), selector de playlist, mini gráfica *sparkline* de MMR dibujada con `QPainter` (tramos verdes en victorias, rojos en derrotas y discontinua ámbar si está pendiente) y lista de los últimos partidos (`#1 | 2v2 | W | 3-1 | +9 ★ MVP`).
-- **Posicionamiento y escalado libre (`F9`):** Desbloquea el overlay para moverlo y escalarlo (65 %–200 % con tirador en esquina, rueda del ratón o botones `− / 100% / +` debajo del overlay sin ensancharlo) guardando posición y tamaño en `config.json`.
-- **Auto-ocultado opcional:** Oculta el overlay durante el partido activo y lo vuelve a mostrar al terminar o en menús.
-- **Persistencia local histórica:** Base de datos SQLite en `data/tracker.db` con tablas `sessions`, `session_playlists`, `matches` (incluyendo `is_mvp`) y `mmr_history`.
+- Ventanas independientes de Windows transparentes y *click-through* (`Qt.WindowTransparentForInput` + `WS_EX_TRANSPARENT`).
+- Atajos globales mediante la API nativa **`RegisterHotKey`** (`ctypes` + `QAbstractNativeEventFilter`), sin permisos de administrador.
+- Fuentes de datos pasivas y oficiales: lectura incremental de `Launch.log`, cliente TCP local de la Stats API oficial (`TAStatsAPI.ini` en `127.0.0.1:49123`), consultas puntuales al bridge HTTPS propio y OCR nativo opcional (`Windows.Media.Ocr`) únicamente sobre el marcador post-partido.
 
 ---
 
@@ -93,22 +125,22 @@ Esto habilita el *flip model* moderno de DXGI en Windows 11, logrando una latenc
 
 | Atajo / Acción | Función |
 |---|---|
-| **`F8`** | Expandir / Contraer gráfica de MMR e historial de partidos *(activo mientras RL está abierto)* |
-| **`F9`** | Desbloquear / Bloquear posición y tamaño (arrastra para mover, rueda o esquina para escalar y guarda en `config.json`) |
-| **`F10`** | Restaurar última sesión (disponible solo antes de que empiece el 1.er partido de la nueva sesión) |
-| **Icono en bandeja del sistema** | Estado (Activo / En reposo), Expandir/Contraer, Bloquear posición y tamaño, Auto-ocultar en partido, Iniciar con Windows, Playlist activa, Restaurar última sesión (`F10`), Nueva sesión, **Configuración** (*Activar Stats API*, *Confirmar MMR en marcador (OCR)*, *Comprobar actualizaciones...*, *Abrir carpeta de datos*, *Abrir archivo de logs*) y Salir |
+| **`F8`** | Expandir / Contraer overlay de sesión (gráfica de MMR e historial reciente) *(activo con RL abierto)* |
+| **`F9`** | Desbloquear / Bloquear los 3 overlays para mover, escalar, alternar visibilidad (ojo) y configurar reglas |
+| **`F10`** | Restaurar la última sesión (disponible solo antes de empezar el 1.er partido de la sesión actual) |
+| **Icono en bandeja del sistema** | **Abrir panel de estadísticas (App Desktop)**, estado (Activo / En reposo), controles de overlay, Auto-ocultar en partido, Iniciar con Windows, Playlist activa, Restaurar sesión (`F10`), Nueva sesión, **Configuración** (*Bridge MMR*, *Activar Stats API*, *Confirmar MMR por OCR*, *Modo Debug*, *Comprobar actualizaciones...*, *Abrir carpeta de datos*, *Abrir logs*) y Salir |
 
 ---
 
 ## Configuración manual de `TAStatsAPI.ini` (solo si la necesitas)
 
-El asistente inicial (o clic derecho en bandeja → **Configuración → Activar Stats API de Rocket League**) ya hace esto por ti automáticamente. Si prefieres revisarlo manualmente, el archivo está en:
+El asistente inicial (o clic derecho en bandeja → **Configuración → Activar Stats API de Rocket League**) configura este archivo automáticamente. Su ubicación estándar es:
 
 ```text
 %USERPROFILE%\Documents\My Games\Rocket League\TAGame\Config\TAStatsAPI.ini
 ```
 
-Debe tener `PacketSendRate` mayor que `0` (por defecto Rocket League trae `PacketSendRate=0`, que desactiva la API):
+Debe tener `PacketSendRate` mayor que `0` (por defecto Rocket League trae `0`, que desactiva la API):
 
 ```ini
 [TAGame.MatchStatsExporter_TA]
@@ -121,41 +153,71 @@ Reinicia Rocket League tras guardar el archivo.
 
 ---
 
+## Estructura del repositorio
+
+```text
+RocketStats/
+├── src/
+│   ├── main.py                        ← Controlador principal, ciclo reposo/activo y señales
+│   ├── config.py                      ← Persistencia de config.json y TAStatsAPI.ini
+│   ├── database.py                    ← SQLite (sesiones, partidos, MMR, jugadores y H2H)
+│   ├── session_manager.py             ← Lógica de sesiones, estimación y conciliación de MMR
+│   ├── dashboard_analytics.py         ← Cálculo de métricas históricas, calendario y bandas de rango
+│   ├── rank_thresholds.py             ← Lectura de umbrales de rango/división e iconos
+│   ├── collectors/                    ← Launch.log, TAStatsAPI, Bridge MMR, OCR post-partido y simulador
+│   ├── system/                        ← Presencia de RL, Z-order, autostart, instancia única y updater
+│   └── ui/                            ← Overlays (MMR, Rango, Lobby H2H), App Desktop, bandeja y diálogos
+├── installer/                         ← Instalador/actualizador portátil con GUI (`RocketStatsInstaller.exe`)
+├── server-go/                         ← Microservicio puente privado en Go hacia PsyNet (Linux ARM64)
+├── tools/                             ← Utilidades auxiliares (`update_thresholds.py` para RL Tracker)
+├── assets/ranks/                      ← 23 iconos de rango + `thresholds.json`
+├── tests/                             ← Suite de tests unitarios y de UI (`pytest`)
+├── build_exe.py                       ← Generador del bundle portátil, ZIPs y el instalador `.exe`
+└── publish_release.py                 ← Publicación automatizada en GitHub Releases
+```
+
+---
+
 ## Desarrollo (PyCharm / Código fuente)
 
-### Instalación en PyCharm (Windows)
-1. Abre el proyecto en PyCharm con un intérprete de **Python 3.11+** (entorno virtual `.venv`).
+### Ejecución local en Windows
+1. Abre el proyecto en PyCharm con **Python 3.11+** (entorno virtual `.venv`).
 2. Instala las dependencias:
    ```powershell
    pip install -r requirements.txt
    ```
-3. **Prueba rápida sin abrir Rocket League (Modo Simulador GC2):**
+3. **Pruebas rápidas sin abrir Rocket League:**
    ```powershell
+   # Simulador GC2 (~1600 MMR) con partidos, instant leave y MVP
    python -m src.main --simulate --expanded
+
+   # Abrir directamente la app desktop de estadísticas
+   python -m src.main --dashboard
    ```
-   Verás aparecer el overlay con una secuencia realista de partidos en 2v2 y 3v3 (~1600 MMR), incluyendo un caso de *instant leave* con conciliación diferida, actualizando la gráfica y `data/tracker.db`.
-4. **Configurar Stats API o depurar `Launch.log` desde consola:**
+4. **Utilidades de diagnóstico / configuración:**
    ```powershell
    python -m src.main --setup-stats-api
    python -m src.main --debug-log
    ```
-   Los patrones Regex de `Launch.log` están aislados en `src/collectors/log_patterns.py`.
 
-### Ejecutar Tests
+### Ejecutar tests
 ```powershell
-pytest -v
+.\.venv\Scripts\pytest.exe -v
 ```
 
-### Compilar y publicar una nueva Release en GitHub
-- **Compilar todo (app + `RocketStats.zip` + `RocketStats-src.zip` + `RocketStatsInstaller.exe`):**
+### Actualizar umbrales de rangos (`assets/ranks/thresholds.json`)
+Si cambian los umbrales en una nueva temporada, puedes regenerar `assets/ranks/thresholds.json` con [`tools/update_thresholds.py`](tools/update_thresholds.py).
+
+### Compilar y sincronizar `dist/RocketStats/`
+- **Sincronizar cambios rápidos en `src/` + regenerar los ZIPs (sin recompilar los `.exe`):**
   ```powershell
-  .\.venv\Scripts\python.exe build_exe.py --version v0.3
+  .\.venv\Scripts\python.exe build_exe.py --update-only
   ```
-- **Publicar una nueva Release completa en GitHub en 1 comando:**
+- **Compilación completa (`RocketStats.exe`, `RocketStatsInstaller.exe` y ZIPs):**
   ```powershell
-  .\.venv\Scripts\python.exe publish_release.py v0.3 --notes "Mejoras y correcciones"
+  .\.venv\Scripts\python.exe build_exe.py
   ```
-- **Publicar una actualización rápida solo de código en `src/` (sin recompilar los `.exe`):**
+- **Recompilar únicamente el instalador (`RocketStatsInstaller.exe`):**
   ```powershell
-  .\.venv\Scripts\python.exe publish_release.py v0.3 --update-only --notes "Mejoras en overlay"
+  .\.venv\Scripts\python.exe build_exe.py --installer-only
   ```

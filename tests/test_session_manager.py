@@ -793,3 +793,59 @@ def test_two_pending_losses_then_win_distributes_realistic_deltas_exact_sum(tmp_
     assert snap.playlists[11].current_mmr == 1378
     assert snap.playlists[11].pending_matches == 0
     db.close()
+
+
+def test_stale_launch_log_rollback_after_bridge_reconciliation_is_ignored(tmp_path: Path) -> None:
+    """Reproduce 2026-12-20 11:07 bug: after early-leave L is reconciled by PsyNet Bridge (1378->1369),
+    queuing Match #2 logs stale cached PartyLeaderMMR=1378 in Launch.log. That stale reading MUST be
+    ignored so current MMR stays 1369, F8 sparkline has no fake green jump, Match #2 W estimates ~0
+    net (not +9), and Bridge's real 1378 reconciles Match #2 as +9 (1369->1378)."""
+    clock = FakeClock(datetime(2026, 12, 20, 9, 58, 0, tzinfo=timezone.utc))
+    db = TrackerDatabase(tmp_path / "stale_launch_log.db")
+    mgr = SessionManager(db, clock=clock)
+
+    # Startup PsyNet Bridge seed: 1378
+    mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=1378, mu=63.8869, source="psynet_bridge_init", timestamp=clock.advance(seconds=5))
+    )
+
+    # Match #1: L 3-6 (early leave) -> reconciled 6s later by PsyNet Bridge to 1369 (-9)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="m1", timestamp=clock.advance(minutes=1)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="L", score_for=3, score_against=6, match_guid="m1", timestamp=clock.advance(minutes=7))
+    )
+    snap1 = mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=1369, mu=63.4381, source="psynet_bridge", timestamp=clock.advance(seconds=6))
+    )
+    assert snap1.playlists[11].current_mmr == 1369
+    assert snap1.matches[0].mmr_delta == -9
+
+    # 17s later: user queues Match #2 -> Launch.log logs stale cached 1378 (mu=63.8869)!
+    snap_stale = mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=1378, mu=63.8869, source="launch_log", timestamp=clock.advance(seconds=17))
+    )
+    assert snap_stale.playlists[11].current_mmr == 1369
+    assert snap_stale.playlists[11].mmr_history == [1378, 1369]  # NO fake green jump back to 1378!
+
+    # Match #2: W 3-0 (pending) -> estimate must be ~1378 (net ~0), NOT 1387 (+9)!
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="m2", timestamp=clock.advance(seconds=1)))
+    snap_m2_pending = mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=0, match_guid="m2", is_mvp=True, timestamp=clock.advance(minutes=5))
+    )
+    pl2 = snap_m2_pending.playlists[11]
+    assert pl2.wins == 1 and pl2.losses == 1
+    assert pl2.current_mmr == 1369
+    assert pl2.estimated_mmr == 1378
+    assert pl2.estimated_net_delta == 0
+
+    # PsyNet Bridge returns real 1378 -> reconciles Match #2 cleanly as 1369 -> 1378 (+9)!
+    snap_m2_done = mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=1378, mu=63.8857, source="psynet_bridge", timestamp=clock.advance(seconds=20))
+    )
+    assert snap_m2_done.playlists[11].pending_matches == 0
+    assert snap_m2_done.playlists[11].current_mmr == 1378
+    assert snap_m2_done.playlists[11].net_mmr_delta == 0
+    assert snap_m2_done.matches[1].mmr_before == 1369
+    assert snap_m2_done.matches[1].mmr_after == 1378
+    assert snap_m2_done.matches[1].mmr_delta == 9
+    db.close()

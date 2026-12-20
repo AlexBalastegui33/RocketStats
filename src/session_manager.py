@@ -641,6 +641,48 @@ class SessionManager:
             pending = [
                 m for m in self._matches if m.playlist_id == pid and m.status == "pending"
             ]
+
+            # Guard against stale Rocket League client PartyLeaderMMR cache in Launch.log:
+            # after an early leave is reconciled by PsyNet Bridge / OCR (e.g. 1378 -> 1369),
+            # queuing the next match can still log the old cached 1378 from before the loss.
+            # When no match is active or pending, ignore any launch_log rollback to an older
+            # pre-match MMR (or within 3 minutes of the last reconciled match without gameplay).
+            if (
+                event.source in ("launch_log", "launch_log_seed")
+                and not pending
+                and not self._in_match
+                and self._last_live_score is None
+                and bounds is not None
+                and bounds[1] is not None
+                and new_mmr != bounds[1]
+            ):
+                pl_matches = [m for m in self._matches if m.playlist_id == pid]
+                last_pl = pl_matches[-1] if pl_matches else None
+                if (
+                    last_pl is not None
+                    and last_pl.status == "reconciled"
+                    and last_pl.mmr_after == bounds[1]
+                ):
+                    matches_earlier_mmr = (
+                        new_mmr == bounds[0]
+                        or any(
+                            m.mmr_before == new_mmr or m.mmr_after == new_mmr
+                            for m in pl_matches
+                        )
+                    )
+                    too_soon_for_new_match = (ts - last_pl.played_at) < timedelta(minutes=3)
+                    if matches_earlier_mmr or too_soon_for_new_match:
+                        get_logger().info(
+                            "[Session] Ignorado MMR obsoleto de %s en pl=%d (%d) -> se mantiene %d",
+                            event.source,
+                            pid,
+                            new_mmr,
+                            bounds[1],
+                        )
+                        self._last_activity_at = ts
+                        self._db.update_session_activity(self._session_id, ts)
+                        return self.get_snapshot()
+
             mmr_changed = bounds is None or bounds[1] != new_mmr
 
             if mmr_changed:
