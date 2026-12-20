@@ -1,0 +1,732 @@
+"""Pre-kickoff Lobby History overlay (teammates & opponents H2H with smooth fade-out)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QMouseEvent, QShowEvent, QWheelEvent
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.config import MAX_UI_SCALE, MIN_UI_SCALE, clamp_ui_scale
+from src.models import PlayerRoleStats
+from src.ui.overlay_controls import OverlayEyeButton
+from src.ui.overlay_window import (
+    COLOR_ACCENT,
+    COLOR_BG,
+    COLOR_NEGATIVE,
+    COLOR_POSITIVE,
+    COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY,
+    COLOR_TEXT_SECONDARY,
+    _apply_win32_click_through,
+)
+
+COLOR_TEAM_ALLY = "#38BDF8"
+COLOR_TEAM_OPP = "#FB7185"
+
+
+def _sample_preview_roster() -> tuple[list[PlayerRoleStats], list[PlayerRoleStats]]:
+    """Sample lobby shown only in F9 edit mode when no live match is active."""
+    teammates = [
+        PlayerRoleStats(
+            player_id="sample_ally",
+            nickname="CompañeroRL",
+            relation="teammate",
+            encounters=4,
+            wins=3,
+            losses=1,
+            last_result="W",
+            last_score_for=3,
+            last_score_against=1,
+        )
+    ]
+    opponents = [
+        PlayerRoleStats(
+            player_id="sample_opp1",
+            nickname="RivalFrecuente",
+            relation="opponent",
+            encounters=6,
+            wins=2,
+            losses=4,
+            last_result="L",
+            last_score_for=2,
+            last_score_against=3,
+        ),
+        PlayerRoleStats(
+            player_id="sample_opp2",
+            nickname="JugadorNuevo",
+            relation="opponent",
+            encounters=0,
+            wins=0,
+            losses=0,
+        ),
+    ]
+    return teammates, opponents
+
+
+class LobbyHistoryWindow(QWidget):
+    """Compact dark pre-kickoff HUD showing H2H stats for current teammates & opponents."""
+
+    position_changed = Signal(int, int)
+    scale_changed = Signal(float)
+    visibility_toggled = Signal(bool)
+    only_if_known_changed = Signal(bool)
+
+    SCALE_STEP = 0.05
+    HIDDEN_EDIT_OPACITY = 0.45
+    FADE_DURATION_MS = 450
+    SAFETY_HIDE_MS = 18_000
+
+    def __init__(
+        self,
+        *,
+        x: int = 24,
+        y: int = 120,
+        ui_scale: float = 1.0,
+        locked: bool = True,
+        user_visible: bool = True,
+        only_if_known: bool = False,
+        simulate_mode: bool = False,
+    ) -> None:
+        super().__init__(None)
+        self._scale = clamp_ui_scale(ui_scale)
+        self._locked = locked
+        self._user_visible = user_visible
+        self._only_if_known = only_if_known
+        self._simulate_mode = simulate_mode
+        self._game_active = False
+        self._game_minimized = False
+        self._lobby_active = False
+        self._active_match_guid: str = ""
+        self._teammates: list[PlayerRoleStats] = []
+        self._opponents: list[PlayerRoleStats] = []
+        self._drag_offset: QPoint | None = None
+        self._preferred_pos = QPoint(x, y)
+        self._on_shown_callback: Callable[[], None] | None = None
+
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(self.FADE_DURATION_MS)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_anim.finished.connect(self._on_fade_finished)
+        self._fading_out = False
+
+        self._safety_timer = QTimer(self)
+        self._safety_timer.setSingleShot(True)
+        self._safety_timer.timeout.connect(self.fade_out_and_hide)
+
+        self._setup_window_flags()
+        self._build_ui()
+        self._apply_styles()
+        self.move(self._preferred_pos)
+
+    def _px(self, base: float, *, minimum: int = 1) -> int:
+        return max(minimum, round(base * self._scale))
+
+    def _ui_font(self, base_pt: float, *, bold: bool = False) -> QFont:
+        f = QFont("Segoe UI")
+        f.setPointSizeF(max(5.5, base_pt * self._scale))
+        f.setBold(bold)
+        return f
+
+    def _mono_font(self, base_pt: float, *, bold: bool = False) -> QFont:
+        f = QFont("Cascadia Mono")
+        f.setPointSizeF(max(5.5, base_pt * self._scale))
+        f.setBold(bold)
+        return f
+
+    def _setup_window_flags(self) -> None:
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        if self._locked:
+            flags |= Qt.WindowType.WindowTransparentForInput
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+
+        self._card = QFrame(self)
+        self._card.setObjectName("lobbyCard")
+        outer.addWidget(self._card)
+
+        self._card_layout = QVBoxLayout(self._card)
+        self._card_layout.setContentsMargins(12, 10, 12, 10)
+        self._card_layout.setSpacing(8)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self._header_lbl = QLabel("LOBBY · HISTORIAL", self._card)
+        self._header_lbl.setObjectName("lobbyHeader")
+        hdr.addWidget(self._header_lbl)
+        hdr.addStretch(1)
+        self._playlist_lbl = QLabel("", self._card)
+        self._playlist_lbl.setObjectName("lobbyPlaylist")
+        hdr.addWidget(self._playlist_lbl)
+        self._card_layout.addLayout(hdr)
+
+        # Team 1 section: Teammate(s)
+        self._ally_section = QFrame(self._card)
+        self._ally_section.setObjectName("allySection")
+        ally_v = QVBoxLayout(self._ally_section)
+        ally_v.setContentsMargins(8, 5, 6, 5)
+        ally_v.setSpacing(4)
+        self._ally_title = QLabel("TU EQUIPO", self._ally_section)
+        self._ally_title.setObjectName("allySectionTitle")
+        ally_v.addWidget(self._ally_title)
+        self._ally_rows_container = QVBoxLayout()
+        self._ally_rows_container.setContentsMargins(0, 0, 0, 0)
+        self._ally_rows_container.setSpacing(3)
+        ally_v.addLayout(self._ally_rows_container)
+        self._card_layout.addWidget(self._ally_section)
+
+        # Team 2 section: Opponents
+        self._opp_section = QFrame(self._card)
+        self._opp_section.setObjectName("oppSection")
+        opp_v = QVBoxLayout(self._opp_section)
+        opp_v.setContentsMargins(8, 5, 6, 5)
+        opp_v.setSpacing(4)
+        self._opp_title = QLabel("RIVALES", self._opp_section)
+        self._opp_title.setObjectName("oppSectionTitle")
+        opp_v.addWidget(self._opp_title)
+        self._opp_rows_container = QVBoxLayout()
+        self._opp_rows_container.setContentsMargins(0, 0, 0, 0)
+        self._opp_rows_container.setSpacing(3)
+        opp_v.addLayout(self._opp_rows_container)
+        self._card_layout.addWidget(self._opp_section)
+
+        # F9 Unlock Footer
+        self._unlock_frame = QFrame(self._card)
+        self._unlock_frame.setObjectName("lobbyUnlockFrame")
+        unlock_v = QVBoxLayout(self._unlock_frame)
+        unlock_v.setContentsMargins(6, 5, 6, 5)
+        unlock_v.setSpacing(5)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(4)
+
+        self._unlock_badge = QLabel("F9 · LOBBY", self._unlock_frame)
+        self._unlock_badge.setObjectName("unlockBadge")
+        top_row.addWidget(self._unlock_badge)
+        top_row.addStretch(1)
+
+        self._eye_btn = OverlayEyeButton(visible=self._user_visible, parent=self._unlock_frame)
+        self._eye_btn.clicked.connect(self._on_eye_clicked)
+        top_row.addWidget(self._eye_btn)
+
+        self._scale_down_btn = QPushButton("−", self._unlock_frame)
+        self._scale_down_btn.setObjectName("scaleBtn")
+        self._scale_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._scale_down_btn.clicked.connect(lambda: self.adjust_scale(-self.SCALE_STEP))
+        top_row.addWidget(self._scale_down_btn)
+
+        self._scale_reset_btn = QPushButton("100%", self._unlock_frame)
+        self._scale_reset_btn.setObjectName("scaleValueBtn")
+        self._scale_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._scale_reset_btn.clicked.connect(lambda: self.set_scale(1.0, emit=True))
+        top_row.addWidget(self._scale_reset_btn)
+
+        self._scale_up_btn = QPushButton("+", self._unlock_frame)
+        self._scale_up_btn.setObjectName("scaleBtn")
+        self._scale_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._scale_up_btn.clicked.connect(lambda: self.adjust_scale(self.SCALE_STEP))
+        top_row.addWidget(self._scale_up_btn)
+        unlock_v.addLayout(top_row)
+
+        self._cb_only_known = QCheckBox("Solo si conozco a alguien del lobby", self._unlock_frame)
+        self._cb_only_known.setObjectName("lobbyRuleCheck")
+        self._cb_only_known.setChecked(self._only_if_known)
+        self._cb_only_known.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cb_only_known.toggled.connect(self._on_only_known_toggled)
+        unlock_v.addWidget(self._cb_only_known)
+
+        self._card_layout.addWidget(self._unlock_frame)
+
+    @property
+    def is_locked(self) -> bool:
+        return self._locked
+
+    @property
+    def is_user_visible(self) -> bool:
+        return self._user_visible
+
+    @property
+    def only_if_known(self) -> bool:
+        return self._only_if_known
+
+    @property
+    def ui_scale(self) -> float:
+        return self._scale
+
+    def set_on_shown_callback(self, callback: Callable[[], None] | None) -> None:
+        self._on_shown_callback = callback
+
+    def set_game_active(self, active: bool) -> None:
+        self._game_active = bool(active)
+        if not self._game_active:
+            self._lobby_active = False
+            self._safety_timer.stop()
+        self._apply_visibility()
+
+    def set_game_minimized(self, minimized: bool) -> None:
+        new_val = bool(minimized)
+        if self._game_minimized == new_val:
+            return
+        self._game_minimized = new_val
+        self._apply_visibility()
+
+    def set_user_visible(self, visible: bool, *, emit: bool = False) -> None:
+        val = bool(visible)
+        if self._user_visible == val:
+            return
+        self._user_visible = val
+        self._apply_styles()
+        self._apply_visibility()
+        if emit:
+            self.visibility_toggled.emit(val)
+
+    def set_only_if_known(self, enabled: bool, *, emit: bool = False) -> None:
+        val = bool(enabled)
+        self._only_if_known = val
+        self._cb_only_known.blockSignals(True)
+        self._cb_only_known.setChecked(val)
+        self._cb_only_known.blockSignals(False)
+        self._apply_visibility()
+        if emit:
+            self.only_if_known_changed.emit(val)
+
+    def set_scale(self, scale: float, *, emit: bool = False) -> None:
+        new_scale = clamp_ui_scale(scale)
+        if abs(new_scale - self._scale) < 0.005:
+            return
+        self._scale = new_scale
+        self._apply_styles()
+        self._rebuild_rows()
+        if emit:
+            self.scale_changed.emit(self._scale)
+
+    def adjust_scale(self, delta: float, *, emit: bool = True) -> None:
+        self.set_scale(self._scale + delta, emit=emit)
+
+    def set_locked(self, locked: bool) -> None:
+        if self._locked == locked:
+            return
+        self._locked = locked
+        self._drag_offset = None
+        if not locked:
+            self._cancel_fade()
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, locked)
+        self._apply_styles()
+        self._rebuild_rows()
+        self._apply_visibility()
+        if self.isVisible():
+            _apply_win32_click_through(int(self.winId()), locked)
+
+    def show_lobby(
+        self,
+        *,
+        match_guid: str,
+        playlist_label: str,
+        teammates: list[PlayerRoleStats],
+        opponents: list[PlayerRoleStats],
+    ) -> None:
+        """Display pre-kickoff lobby stats split by team."""
+        self._cancel_fade()
+        self._active_match_guid = match_guid
+        self._playlist_lbl.setText(playlist_label)
+        self._teammates = list(teammates)
+        self._opponents = list(opponents)
+        self._lobby_active = bool(self._teammates or self._opponents)
+        self._rebuild_rows()
+        if self._lobby_active:
+            self._safety_timer.start(self.SAFETY_HIDE_MS)
+        self._apply_visibility()
+
+    def clear_lobby(self) -> None:
+        """Hide immediately without animation (e.g. on MatchDestroyed / sleep)."""
+        self._cancel_fade()
+        self._safety_timer.stop()
+        self._lobby_active = False
+        self._active_match_guid = ""
+        self._teammates = []
+        self._opponents = []
+        self._rebuild_rows()
+        self._apply_visibility()
+
+    def fade_out_and_hide(self, match_guid: str = "") -> None:
+        """Smoothly fade out the pre-kickoff overlay when the kickoff countdown ends."""
+        if match_guid and self._active_match_guid and match_guid != self._active_match_guid:
+            return
+        self._safety_timer.stop()
+        self._lobby_active = False
+        if not self._locked:
+            # Stay visible while the user is actively positioning it in F9 mode.
+            return
+        if not self.isVisible() or self._fading_out:
+            return
+        self._fading_out = True
+        self._fade_anim.stop()
+        self._fade_anim.setStartValue(self.windowOpacity())
+        self._fade_anim.setEndValue(0.0)
+        self._fade_anim.start()
+
+    def _cancel_fade(self) -> None:
+        if self._fading_out or self._fade_anim.state() == QPropertyAnimation.State.Running:
+            self._fade_anim.stop()
+        self._fading_out = False
+        self.setWindowOpacity(
+            self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
+        )
+
+    def _on_fade_finished(self) -> None:
+        was_fading = self._fading_out
+        self._fading_out = False
+        if was_fading and self._locked and not self._lobby_active:
+            self.hide()
+            self.setWindowOpacity(1.0)
+
+    def _has_any_known_player(self) -> bool:
+        return any(p.encounters > 0 for p in (*self._teammates, *self._opponents))
+
+    def _should_show_when_locked(self) -> bool:
+        if not self._game_active or self._game_minimized or not self._user_visible:
+            return False
+        if not self._lobby_active:
+            return False
+        if self._only_if_known and not self._has_any_known_player():
+            return False
+        return True
+
+    def _apply_visibility(self) -> None:
+        if not self._game_active or self._game_minimized:
+            self._cancel_fade()
+            if self.isVisible():
+                self.hide()
+            return
+
+        if not self._locked:
+            self._cancel_fade()
+            if not self.isVisible():
+                self.show()
+            _apply_win32_click_through(int(self.winId()), False)
+            return
+
+        if not self._should_show_when_locked():
+            if not self._fading_out and self.isVisible():
+                self.hide()
+            return
+
+        self._cancel_fade()
+        was_visible = self.isVisible()
+        if not was_visible:
+            self.show()
+        _apply_win32_click_through(int(self.winId()), True)
+        if not was_visible and self._on_shown_callback is not None:
+            self._on_shown_callback()
+
+    @staticmethod
+    def _clear_layout(layout: QVBoxLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _make_player_row(self, stats: PlayerRoleStats, parent: QWidget) -> QWidget:
+        row_widget = QWidget(parent)
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 1, 0, 1)
+        row.setSpacing(self._px(8, minimum=5))
+
+        nick = stats.nickname
+        if len(nick) > 18:
+            nick = nick[:17] + "…"
+        name_lbl = QLabel(nick, row_widget)
+        name_lbl.setFont(self._ui_font(8.8, bold=True))
+        name_lbl.setStyleSheet(f"color: {COLOR_TEXT_PRIMARY};")
+        row.addWidget(name_lbl, 1)
+
+        if stats.encounters <= 0:
+            stat_lbl = QLabel("Nuevo", row_widget)
+            stat_lbl.setFont(self._mono_font(8.2))
+            stat_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+            row.addWidget(stat_lbl, 0)
+        else:
+            wr = stats.win_rate
+            wr_txt = f" ({wr:.0f}%)" if wr is not None else ""
+            if wr is not None and wr > 50.0:
+                color = COLOR_POSITIVE
+            elif wr is not None and wr < 50.0:
+                color = COLOR_NEGATIVE
+            else:
+                color = COLOR_TEXT_SECONDARY
+
+            record_lbl = QLabel(
+                f"{stats.encounters}x · {stats.wins}W-{stats.losses}L{wr_txt}",
+                row_widget,
+            )
+            record_lbl.setFont(self._mono_font(8.2, bold=True))
+            record_lbl.setStyleSheet(f"color: {color};")
+            row.addWidget(record_lbl, 0)
+
+            if (
+                stats.last_result is not None
+                and stats.last_score_for is not None
+                and stats.last_score_against is not None
+            ):
+                last_lbl = QLabel(
+                    f"{stats.last_result} {stats.last_score_for}-{stats.last_score_against}",
+                    row_widget,
+                )
+                last_lbl.setFont(self._mono_font(7.6))
+                last_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+                row.addWidget(last_lbl, 0)
+
+        return row_widget
+
+    def _rebuild_rows(self) -> None:
+        self._clear_layout(self._ally_rows_container)
+        self._clear_layout(self._opp_rows_container)
+
+        if not self._locked and not self._lobby_active:
+            allies, opps = _sample_preview_roster()
+            if not self._playlist_lbl.text():
+                self._playlist_lbl.setText("2v2 · vista previa")
+        else:
+            allies, opps = self._teammates, self._opponents
+
+        self._ally_section.setVisible(bool(allies))
+        for p in allies:
+            self._ally_rows_container.addWidget(self._make_player_row(p, self._ally_section))
+
+        self._opp_section.setVisible(bool(opps))
+        for p in opps:
+            self._opp_rows_container.addWidget(self._make_player_row(p, self._opp_section))
+
+        self.adjustSize()
+        self._ensure_within_screen_bounds()
+
+    def _apply_styles(self) -> None:
+        pad_x = self._px(12, minimum=8)
+        pad_y = self._px(9, minimum=6)
+        self._card_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
+        self._card_layout.setSpacing(self._px(7, minimum=4))
+        self._card.setMinimumWidth(self._px(292, minimum=210))
+
+        self._header_lbl.setFont(self._ui_font(7.6, bold=True))
+        self._playlist_lbl.setFont(self._mono_font(7.4))
+        self._ally_title.setFont(self._ui_font(7.2, bold=True))
+        self._opp_title.setFont(self._ui_font(7.2, bold=True))
+
+        btn_sz = self._px(18, minimum=14)
+        self._scale_down_btn.setFixedSize(btn_sz, btn_sz)
+        self._scale_up_btn.setFixedSize(btn_sz, btn_sz)
+        self._eye_btn.set_scaled_size(btn_sz)
+        self._eye_btn.set_overlay_visible(self._user_visible)
+        self._scale_reset_btn.setFixedHeight(btn_sz)
+        self._unlock_badge.setFixedHeight(btn_sz)
+        self._scale_reset_btn.setText(f"{round(self._scale * 100)}%")
+        self._scale_down_btn.setEnabled(self._scale > MIN_UI_SCALE + 0.005)
+        self._scale_up_btn.setEnabled(self._scale < MAX_UI_SCALE - 0.005)
+
+        self._scale_down_btn.setFont(self._ui_font(8.0, bold=True))
+        self._scale_up_btn.setFont(self._ui_font(8.0, bold=True))
+        self._scale_reset_btn.setFont(self._mono_font(7.4, bold=True))
+        self._unlock_badge.setFont(self._ui_font(7.0, bold=True))
+        self._cb_only_known.setFont(self._ui_font(7.4))
+
+        border_color = (
+            "rgba(255, 255, 255, 28)"
+            if self._locked
+            else ("rgba(56, 189, 248, 175)" if self._user_visible else "rgba(244, 63, 94, 185)")
+        )
+        radius = self._px(10, minimum=6)
+        sec_radius = self._px(6, minimum=4)
+        badge_radius = self._px(4, minimum=3)
+
+        self._card.setStyleSheet(
+            f"""
+            QFrame#lobbyCard {{
+                background-color: {COLOR_BG};
+                border: 1px solid {border_color};
+                border-radius: {radius}px;
+            }}
+            QLabel#lobbyHeader {{
+                color: {COLOR_TEXT_SECONDARY};
+                letter-spacing: 0.7px;
+            }}
+            QLabel#lobbyPlaylist {{
+                color: {COLOR_TEXT_MUTED};
+            }}
+            QFrame#allySection {{
+                background-color: rgba(56, 189, 248, 14);
+                border: 1px solid rgba(56, 189, 248, 36);
+                border-left: 3px solid {COLOR_TEAM_ALLY};
+                border-radius: {sec_radius}px;
+            }}
+            QLabel#allySectionTitle {{
+                color: {COLOR_TEAM_ALLY};
+                letter-spacing: 0.6px;
+            }}
+            QFrame#oppSection {{
+                background-color: rgba(251, 113, 133, 14);
+                border: 1px solid rgba(251, 113, 133, 36);
+                border-left: 3px solid {COLOR_TEAM_OPP};
+                border-radius: {sec_radius}px;
+            }}
+            QLabel#oppSectionTitle {{
+                color: {COLOR_TEAM_OPP};
+                letter-spacing: 0.6px;
+            }}
+            QFrame#lobbyUnlockFrame {{
+                background-color: rgba(15, 23, 42, 195);
+                border: 1px solid rgba(56, 189, 248, 90);
+                border-radius: {sec_radius}px;
+            }}
+            QLabel#unlockBadge {{
+                color: #0B1220;
+                background-color: {COLOR_ACCENT};
+                border-radius: {badge_radius}px;
+                padding: 1px {self._px(5, minimum=3)}px;
+            }}
+            QPushButton#scaleBtn {{
+                color: {COLOR_TEXT_PRIMARY};
+                background-color: rgba(56, 189, 248, 35);
+                border: 1px solid rgba(56, 189, 248, 130);
+                border-radius: {badge_radius}px;
+                padding: 0px;
+            }}
+            QPushButton#scaleBtn:hover {{
+                background-color: rgba(56, 189, 248, 75);
+            }}
+            QPushButton#scaleBtn:disabled {{
+                color: {COLOR_TEXT_MUTED};
+                background-color: rgba(255, 255, 255, 10);
+                border-color: rgba(255, 255, 255, 20);
+            }}
+            QPushButton#scaleValueBtn {{
+                color: {COLOR_ACCENT};
+                background-color: rgba(15, 23, 42, 180);
+                border: 1px solid rgba(56, 189, 248, 110);
+                border-radius: {badge_radius}px;
+                padding: 0px {self._px(4, minimum=3)}px;
+            }}
+            QPushButton#eyeToggleBtn {{
+                background-color: rgba(56, 189, 248, 30);
+                border: 1px solid rgba(56, 189, 248, 130);
+                border-radius: {badge_radius}px;
+                padding: 0px;
+            }}
+            QPushButton#eyeToggleBtn[overlayHidden="true"] {{
+                background-color: rgba(244, 63, 94, 42);
+                border: 1px solid rgba(244, 63, 94, 175);
+            }}
+            QCheckBox#lobbyRuleCheck {{
+                color: {COLOR_TEXT_PRIMARY};
+                spacing: {self._px(5, minimum=3)}px;
+            }}
+            QCheckBox#lobbyRuleCheck::indicator {{
+                width: {self._px(12, minimum=9)}px;
+                height: {self._px(12, minimum=9)}px;
+                border-radius: 3px;
+                border: 1px solid rgba(148, 163, 184, 150);
+                background-color: rgba(15, 23, 42, 200);
+            }}
+            QCheckBox#lobbyRuleCheck::indicator:checked {{
+                border-color: {COLOR_ACCENT};
+                background-color: {COLOR_ACCENT};
+            }}
+            """
+        )
+
+        self._unlock_frame.setVisible(not self._locked)
+        if not self._fading_out:
+            self.setWindowOpacity(
+                self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
+            )
+        self.adjustSize()
+
+    def _on_eye_clicked(self) -> None:
+        self.set_user_visible(not self._user_visible, emit=True)
+
+    def _on_only_known_toggled(self, checked: bool) -> None:
+        self._only_if_known = bool(checked)
+        self.only_if_known_changed.emit(self._only_if_known)
+
+    def _ensure_within_screen_bounds(self) -> None:
+        screen = self.screen()
+        if screen is None:
+            return
+        geo = screen.geometry()
+        w = max(self.width(), self.sizeHint().width())
+        h = max(self.height(), self.sizeHint().height())
+        max_x = max(geo.left(), geo.left() + geo.width() - w)
+        max_y = max(geo.top(), geo.top() + geo.height() - h)
+        clamped_x = max(geo.left(), min(self._preferred_pos.x(), max_x))
+        clamped_y = max(geo.top(), min(self._preferred_pos.y(), max_y))
+        if self.x() != clamped_x or self.y() != clamped_y:
+            self.move(clamped_x, clamped_y)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        _apply_win32_click_through(int(self.winId()), self._locked)
+        self._ensure_within_screen_bounds()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self._locked and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self._locked and self._drag_offset is not None:
+            new_pos = event.globalPosition().toPoint() - self._drag_offset
+            self._preferred_pos = new_pos
+            self.move(new_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if not self._locked and self._drag_offset is not None:
+            self._drag_offset = None
+            self._preferred_pos = self.pos()
+            self._ensure_within_screen_bounds()
+            self._preferred_pos = self.pos()
+            self.position_changed.emit(self.x(), self.y())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if not self._locked:
+            delta_y = event.angleDelta().y()
+            if delta_y > 0:
+                self.adjust_scale(self.SCALE_STEP)
+                event.accept()
+                return
+            if delta_y < 0:
+                self.adjust_scale(-self.SCALE_STEP)
+                event.accept()
+                return
+        super().wheelEvent(event)

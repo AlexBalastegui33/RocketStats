@@ -523,6 +523,22 @@ class SessionManager:
                             match_guid=last.match_guid,
                         )
                         self._notify()
+                    if event.lobby_players and last.id is not None:
+                        enc_guid = (
+                            last.match_guid
+                            or event.match_guid
+                            or f"match:{last.id}"
+                        )
+                        self._db.record_match_encounters(
+                            match_id=last.id,
+                            match_guid=enc_guid,
+                            playlist_id=last.playlist_id,
+                            result=last.result,
+                            score_for=last.score_for,
+                            score_against=last.score_against,
+                            players=event.lobby_players,
+                            played_at=last.played_at,
+                        )
                     return self.get_snapshot()
 
             bounds = self._playlist_mmr.get(playlist_id)
@@ -562,6 +578,27 @@ class SessionManager:
             )
             self._db.insert_match(record)
             self._matches.append(record)
+            if event.lobby_players:
+                enc_guid = (
+                    record.match_guid
+                    or f"match:{record.id if record.id is not None else int(ts.timestamp())}"
+                )
+                saved_enc = self._db.record_match_encounters(
+                    match_id=record.id,
+                    match_guid=enc_guid,
+                    playlist_id=record.playlist_id,
+                    result=record.result,
+                    score_for=record.score_for,
+                    score_against=record.score_against,
+                    players=event.lobby_players,
+                    played_at=ts,
+                )
+                logger.info(
+                    "[Session] Registrados %d jugador(es) del lobby para partido #%d (guid=%s)",
+                    saved_enc,
+                    record.sequence_number,
+                    enc_guid,
+                )
             logger.info(
                 "[Session] Partido #%d registrado: session=%d pl=%d %s %d-%d "
                 "mmr=%s->%s (%s) status=%s mvp=%s guid=%s",

@@ -97,6 +97,11 @@ class AppConfig:
     rank_show_on_searching: bool = True
     rank_show_on_post_match: bool = True
     rank_show_always: bool = False
+    lobby_overlay_x: int = 24
+    lobby_overlay_y: int = 120
+    lobby_overlay_scale: float = 1.0
+    overlay_lobby_visible: bool = True
+    lobby_only_if_known: bool = False
     auto_hide_in_match: bool = False
     default_playlist_id: int = DEFAULT_PLAYLIST_ID
     auto_detect_playlist: bool = True
@@ -171,6 +176,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     merged["rank_overlay_height_scale"] = clamp_rank_height_scale(
         merged.get("rank_overlay_height_scale", 1.0)
     )
+    merged["lobby_overlay_scale"] = clamp_ui_scale(merged.get("lobby_overlay_scale", 1.0))
     try:
         return AppConfig(**merged)
     except TypeError:

@@ -40,10 +40,13 @@ from src.diagnostics import get_active_log_path, get_logger, setup_diagnostics
 from src.models import (
     PLAYLISTS,
     LiveScoreEvent,
+    LobbyRosterEvent,
     MatchEndedEvent,
     MatchStartedEvent,
+    PlayerRoleStats,
     SessionSnapshot,
     SkillUpdateEvent,
+    playlist_short_name,
 )
 from src.session_manager import SessionManager
 from src.system.autostart import is_autostart_enabled, set_autostart
@@ -58,6 +61,7 @@ from src.system.window_zorder import OverlayZOrderController
 from src.ui.bridge_dialog import BridgeSettingsDialog
 from src.ui.dashboard_window import DashboardWindow
 from src.ui.hotkeys import GlobalHotkeyManager
+from src.ui.lobby_history_window import LobbyHistoryWindow
 from src.ui.overlay_window import OverlayWindow
 from src.ui.rank_viewer_window import RankViewerWindow
 from src.ui.setup_dialog import FirstRunSetupDialog
@@ -144,6 +148,16 @@ class TrackerController(QObject):
             simulate_mode=simulate,
         )
 
+        self._lobby_overlay = LobbyHistoryWindow(
+            x=config.lobby_overlay_x,
+            y=config.lobby_overlay_y,
+            ui_scale=config.lobby_overlay_scale,
+            locked=config.locked,
+            user_visible=config.overlay_lobby_visible,
+            only_if_known=config.lobby_only_if_known,
+            simulate_mode=simulate,
+        )
+
         autostart_now = is_autostart_enabled()
         self._config.start_with_windows = autostart_now
 
@@ -193,13 +207,14 @@ class TrackerController(QObject):
         self._game_watcher: GamePresenceWatcher | None = None
         self._dashboard: DashboardWindow | None = None
         self._zorder_controller = OverlayZOrderController(
-            get_overlay_windows=lambda: [self._overlay, self._rank_overlay],
+            get_overlay_windows=lambda: [self._overlay, self._rank_overlay, self._lobby_overlay],
             is_force_topmost=lambda: not self._overlay.is_locked,
             on_game_minimized_changed=self._on_game_minimized_changed,
             parent=self,
         )
         self._overlay.set_on_shown_callback(self._zorder_controller.sync_now)
         self._rank_overlay.set_on_shown_callback(self._zorder_controller.sync_now)
+        self._lobby_overlay.set_on_shown_callback(self._zorder_controller.sync_now)
 
         self._connect_signals()
         self._tray.show()
@@ -218,6 +233,7 @@ class TrackerController(QObject):
             # Option A: Resident sleep mode until Rocket League launches (0 workers, ~0% CPU).
             self._overlay.set_game_active(False)
             self._rank_overlay.set_game_active(False)
+            self._lobby_overlay.set_game_active(False)
             self._tray.set_game_active(False)
             self._game_watcher = GamePresenceWatcher(
                 poll_interval_ms=self._config.game_poll_interval_ms,
@@ -251,6 +267,11 @@ class TrackerController(QObject):
             self._on_rank_overlay_visibility_rules_changed
         )
 
+        self._lobby_overlay.position_changed.connect(self._on_lobby_overlay_position_changed)
+        self._lobby_overlay.scale_changed.connect(self._on_lobby_overlay_scale_changed)
+        self._lobby_overlay.visibility_toggled.connect(self._on_lobby_overlay_visibility_toggled)
+        self._lobby_overlay.only_if_known_changed.connect(self._on_lobby_only_if_known_changed)
+
         self._tray.open_dashboard_requested.connect(self.open_dashboard)
         self._tray.toggle_expand_requested.connect(self.toggle_expanded)
         self._tray.toggle_lock_requested.connect(self.toggle_locked)
@@ -275,6 +296,7 @@ class TrackerController(QObject):
     def _on_game_minimized_changed(self, minimized: bool) -> None:
         self._overlay.set_game_minimized(minimized)
         self._rank_overlay.set_game_minimized(minimized)
+        self._lobby_overlay.set_game_minimized(minimized)
 
     def _on_game_started(self) -> None:
         get_logger().info("[Controller] Rocket League detectado -> activando overlay y nueva sesión.")
@@ -314,6 +336,8 @@ class TrackerController(QObject):
         self._rank_overlay.set_post_match(False)
         self._rank_overlay.set_game_minimized(False)
         self._rank_overlay.set_game_active(True)
+        self._lobby_overlay.set_game_minimized(False)
+        self._lobby_overlay.set_game_active(True)
         if not self._simulate and not self._always_show:
             self._zorder_controller.start()
         self._tray.set_game_active(True, simulate_mode=self._simulate)
@@ -343,6 +367,9 @@ class TrackerController(QObject):
         self._rank_overlay.set_post_match(False)
         self._rank_overlay.set_game_minimized(False)
         self._rank_overlay.set_game_active(False)
+        self._lobby_overlay.clear_lobby()
+        self._lobby_overlay.set_game_minimized(False)
+        self._lobby_overlay.set_game_active(False)
         self._tray.set_game_active(False, simulate_mode=self._simulate)
         self._sync_tray(self._session.get_snapshot())
 
@@ -430,6 +457,8 @@ class TrackerController(QObject):
         api_worker.match_started.connect(self._handle_match_started)
         api_worker.match_ended.connect(self._handle_match_ended)
         api_worker.match_destroyed.connect(self._handle_match_destroyed)
+        api_worker.lobby_roster_updated.connect(self._handle_lobby_roster_updated)
+        api_worker.kickoff_started.connect(self._handle_kickoff_started)
         api_worker.connection_changed.connect(self._on_stats_api_connection)
         api_thread.start()
         self._threads.append(api_thread)
@@ -504,10 +533,47 @@ class TrackerController(QObject):
 
     def _handle_menu_entered(self) -> None:
         self._rank_overlay.set_post_match(False)
+        self._lobby_overlay.clear_lobby()
+
+    def _handle_lobby_roster_updated(self, event: LobbyRosterEvent) -> None:
+        """Query H2H stats for each teammate/opponent and show the pre-kickoff overlay."""
+        teammates: list[PlayerRoleStats] = [
+            self._db.get_player_role_stats(
+                p.player_id,
+                "teammate",
+                fallback_nickname=p.nickname,
+            )
+            for p in event.teammates
+        ]
+        opponents: list[PlayerRoleStats] = [
+            self._db.get_player_role_stats(
+                p.player_id,
+                "opponent",
+                fallback_nickname=p.nickname,
+            )
+            for p in event.opponents
+        ]
+        if not teammates and not opponents:
+            return
+        pl_id = event.playlist_id
+        if pl_id is None:
+            pl_id = self._session.get_snapshot().active_playlist_id
+        pl_label = playlist_short_name(pl_id)
+        self._lobby_overlay.show_lobby(
+            match_guid=event.match_guid,
+            playlist_label=pl_label,
+            teammates=teammates,
+            opponents=opponents,
+        )
+
+    def _handle_kickoff_started(self, match_guid: str) -> None:
+        """Fade out the pre-kickoff lobby overlay once the countdown finishes."""
+        self._lobby_overlay.fade_out_and_hide(match_guid)
 
     def _handle_match_destroyed(self, match_guid: str) -> None:
         """Triggered instantaneously by TAStatsAPI when leaving a match/post-game lobby."""
         self._rank_overlay.set_post_match(False)
+        self._lobby_overlay.clear_lobby()
         clean_guid = match_guid.strip()
         if not clean_guid:
             return
@@ -1067,6 +1133,7 @@ class TrackerController(QObject):
         new_state = not self._overlay.is_locked
         self._overlay.set_locked(new_state)
         self._rank_overlay.set_locked(new_state)
+        self._lobby_overlay.set_locked(new_state)
         self._config.locked = new_state
         pos = self._overlay.pos()
         self._config.window_x = pos.x()
@@ -1079,6 +1146,10 @@ class TrackerController(QObject):
         self._config.rank_overlay_height_scale = clamp_rank_height_scale(
             self._rank_overlay.height_scale
         )
+        lpos = self._lobby_overlay.pos()
+        self._config.lobby_overlay_x = lpos.x()
+        self._config.lobby_overlay_y = lpos.y()
+        self._config.lobby_overlay_scale = clamp_ui_scale(self._lobby_overlay.ui_scale)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
         self._zorder_controller.sync_now()
@@ -1175,6 +1246,23 @@ class TrackerController(QObject):
         self._config.rank_show_on_searching = show_on_searching
         self._config.rank_show_on_post_match = show_on_post_match
         self._config.rank_show_always = show_always
+        self._persist_config()
+
+    def _on_lobby_overlay_position_changed(self, x: int, y: int) -> None:
+        self._config.lobby_overlay_x = x
+        self._config.lobby_overlay_y = y
+        self._persist_config()
+
+    def _on_lobby_overlay_scale_changed(self, scale: float) -> None:
+        self._config.lobby_overlay_scale = clamp_ui_scale(scale)
+        self._persist_config()
+
+    def _on_lobby_overlay_visibility_toggled(self, visible: bool) -> None:
+        self._config.overlay_lobby_visible = visible
+        self._persist_config()
+
+    def _on_lobby_only_if_known_changed(self, only_if_known: bool) -> None:
+        self._config.lobby_only_if_known = only_if_known
         self._persist_config()
 
     def _on_auto_playlist_selected(self) -> None:
@@ -1368,6 +1456,7 @@ class TrackerController(QObject):
             self._dashboard = None
         self._overlay.close()
         self._rank_overlay.close()
+        self._lobby_overlay.close()
         self._persist_config()
         self._db.close()
 

@@ -8,6 +8,7 @@ from typing import Literal
 
 MatchResult = Literal["W", "L"]
 MatchStatus = Literal["pending", "reconciled"]
+PlayerRelation = Literal["teammate", "opponent"]
 
 
 @dataclass(frozen=True)
@@ -206,6 +207,107 @@ class MatchStartedEvent:
 
 
 @dataclass(frozen=True)
+class LobbyPlayerInfo:
+    """Another player (teammate or opponent) present in an online match."""
+
+    player_id: str
+    nickname: str
+    relation: PlayerRelation
+    platform: str = ""
+
+
+@dataclass(frozen=True)
+class LobbyRosterEvent:
+    """Emitted during pre-kickoff / match start with all non-local players split by team."""
+
+    match_guid: str
+    playlist_id: int | None
+    teammates: tuple[LobbyPlayerInfo, ...]
+    opponents: tuple[LobbyPlayerInfo, ...]
+    timestamp: datetime = field(default_factory=utc_now)
+
+
+@dataclass(frozen=True)
+class PlayerRoleStats:
+    """Historical record for one player in a specific role (teammate OR opponent)."""
+
+    player_id: str
+    nickname: str
+    relation: PlayerRelation
+    encounters: int
+    wins: int
+    losses: int
+    last_result: MatchResult | None = None
+    last_score_for: int | None = None
+    last_score_against: int | None = None
+    last_played_at: datetime | None = None
+    previous_nicknames: tuple[str, ...] = ()
+
+    @property
+    def win_rate(self) -> float | None:
+        total = self.wins + self.losses
+        if total <= 0:
+            return None
+        return (self.wins / total) * 100.0
+
+
+@dataclass(frozen=True)
+class PlayerEncounterRecord:
+    """Single historical match played with or against a player."""
+
+    id: int
+    match_id: int | None
+    match_guid: str
+    player_id: str
+    nickname_at_match: str
+    playlist_id: int
+    relation: PlayerRelation
+    result: MatchResult
+    score_for: int
+    score_against: int
+    played_at: datetime
+
+
+@dataclass(frozen=True)
+class PlayerHistorySummary:
+    """Aggregated H2H history for one player across all matches (for the desktop app)."""
+
+    player_id: str
+    platform: str
+    last_nickname: str
+    previous_nicknames: tuple[str, ...]
+    total_encounters: int
+    opp_wins: int
+    opp_losses: int
+    mate_wins: int
+    mate_losses: int
+    first_seen_at: datetime
+    last_seen_at: datetime
+    last_result: MatchResult | None = None
+    last_relation: PlayerRelation | None = None
+
+    @property
+    def opp_total(self) -> int:
+        return self.opp_wins + self.opp_losses
+
+    @property
+    def mate_total(self) -> int:
+        return self.mate_wins + self.mate_losses
+
+    @property
+    def opp_win_rate(self) -> float | None:
+        if self.opp_total <= 0:
+            return None
+        return (self.opp_wins / self.opp_total) * 100.0
+
+    @property
+    def mate_win_rate(self) -> float | None:
+        if self.mate_total <= 0:
+            return None
+        return (self.mate_wins / self.mate_total) * 100.0
+
+
+@dataclass(frozen=True)
 class MatchEndedEvent:
     """Emitted when a match concludes with score and win/loss outcome."""
 
@@ -216,6 +318,7 @@ class MatchEndedEvent:
     match_guid: str | None = None
     is_mvp: bool = False
     estimated_mmr_delta: int | None = None
+    lobby_players: tuple[LobbyPlayerInfo, ...] = ()
     timestamp: datetime = field(default_factory=utc_now)
 
 

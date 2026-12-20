@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.models import MatchRecord, MatchResult, MatchStatus
+from src.models import (
+    LobbyPlayerInfo,
+    MatchRecord,
+    MatchResult,
+    MatchStatus,
+    PlayerEncounterRecord,
+    PlayerHistorySummary,
+    PlayerRelation,
+    PlayerRoleStats,
+)
 
 
 def _to_iso(dt: datetime) -> str:
@@ -105,6 +116,38 @@ class TrackerDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_mmr_history_playlist_time
                     ON mmr_history (playlist_id, recorded_at);
+
+                CREATE TABLE IF NOT EXISTS players (
+                    player_id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL DEFAULT '',
+                    last_nickname TEXT NOT NULL,
+                    previous_nicknames TEXT NOT NULL DEFAULT '[]',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS player_encounters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    match_id INTEGER,
+                    match_guid TEXT NOT NULL,
+                    player_id TEXT NOT NULL,
+                    nickname_at_match TEXT NOT NULL,
+                    playlist_id INTEGER NOT NULL,
+                    relation TEXT NOT NULL CHECK(relation IN ('teammate', 'opponent')),
+                    result TEXT NOT NULL CHECK(result IN ('W', 'L')),
+                    score_for INTEGER NOT NULL DEFAULT 0,
+                    score_against INTEGER NOT NULL DEFAULT 0,
+                    played_at TEXT NOT NULL,
+                    UNIQUE(match_guid, player_id),
+                    FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE SET NULL,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_encounters_player_time
+                    ON player_encounters (player_id, played_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_encounters_player_relation
+                    ON player_encounters (player_id, relation);
                 """
             )
             # Safe schema migration for databases created before `is_mvp` existed.
@@ -613,3 +656,314 @@ class TrackerDatabase:
                 (session_id, match_guid),
             ).fetchone()
             return row is not None
+
+    # ---- Players & Teammates/Opponents H2H History ----
+    @staticmethod
+    def _infer_platform(player_id: str, explicit_platform: str = "") -> str:
+        if explicit_platform.strip():
+            return explicit_platform.strip()
+        if "|" in player_id:
+            head = player_id.split("|", 1)[0].strip()
+            if head:
+                return head
+        return ""
+
+    @staticmethod
+    def _parse_prev_nicknames(raw: str | None) -> tuple[str, ...]:
+        if not raw:
+            return ()
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return tuple(str(x) for x in parsed if isinstance(x, str) and x.strip())
+        except json.JSONDecodeError:
+            pass
+        return ()
+
+    def record_match_encounters(
+        self,
+        *,
+        match_id: int | None,
+        match_guid: str,
+        playlist_id: int,
+        result: MatchResult,
+        score_for: int,
+        score_against: int,
+        players: Iterable[LobbyPlayerInfo],
+        played_at: datetime,
+    ) -> int:
+        """Persist all teammates/opponents from a finished match (deduplicated by match_guid+player_id)."""
+        clean_guid = match_guid.strip()
+        if not clean_guid:
+            return 0
+        ts = _to_iso(played_at)
+        inserted = 0
+        with self._lock:
+            for p in players:
+                pid = p.player_id.strip()
+                nick = p.nickname.strip()
+                if not pid or not nick:
+                    continue
+                platform = self._infer_platform(pid, p.platform)
+                existing = self._conn.execute(
+                    """
+                    SELECT platform, last_nickname, previous_nicknames, last_seen_at
+                    FROM players
+                    WHERE player_id = ?
+                    """,
+                    (pid,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO players (
+                            player_id, platform, last_nickname, previous_nicknames,
+                            first_seen_at, last_seen_at
+                        )
+                        VALUES (?, ?, ?, '[]', ?, ?)
+                        """,
+                        (pid, platform, nick, ts, ts),
+                    )
+                else:
+                    old_nick = str(existing["last_nickname"] or "")
+                    prev_list = list(self._parse_prev_nicknames(existing["previous_nicknames"]))
+                    if old_nick and old_nick != nick:
+                        if old_nick not in prev_list:
+                            prev_list.append(old_nick)
+                        prev_list = [x for x in prev_list if x != nick][-10:]
+                    new_platform = platform or str(existing["platform"] or "")
+                    old_last_seen = str(existing["last_seen_at"] or "")
+                    new_last_seen = ts if ts >= old_last_seen else old_last_seen
+                    self._conn.execute(
+                        """
+                        UPDATE players
+                        SET platform = ?, last_nickname = ?, previous_nicknames = ?, last_seen_at = ?
+                        WHERE player_id = ?
+                        """,
+                        (new_platform, nick, json.dumps(prev_list, ensure_ascii=False), new_last_seen, pid),
+                    )
+
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO player_encounters (
+                        match_id, match_guid, player_id, nickname_at_match,
+                        playlist_id, relation, result, score_for, score_against, played_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        match_id,
+                        clean_guid,
+                        pid,
+                        nick,
+                        playlist_id,
+                        p.relation,
+                        result,
+                        score_for,
+                        score_against,
+                        ts,
+                    ),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    inserted += 1
+            self._conn.commit()
+        return inserted
+
+    def get_player_role_stats(
+        self,
+        player_id: str,
+        relation: PlayerRelation,
+        *,
+        fallback_nickname: str = "",
+    ) -> PlayerRoleStats:
+        """Return historical W/L and last match for one player strictly in `relation` (teammate/opponent)."""
+        pid = player_id.strip()
+        with self._lock:
+            p_row = self._conn.execute(
+                "SELECT last_nickname, previous_nicknames FROM players WHERE player_id = ?",
+                (pid,),
+            ).fetchone()
+            agg = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS cnt,
+                    SUM(CASE WHEN result = 'W' THEN 1 ELSE 0 END) AS wins,
+                    SUM(CASE WHEN result = 'L' THEN 1 ELSE 0 END) AS losses
+                FROM player_encounters
+                WHERE player_id = ? AND relation = ?
+                """,
+                (pid, relation),
+            ).fetchone()
+            last_row = self._conn.execute(
+                """
+                SELECT result, score_for, score_against, played_at
+                FROM player_encounters
+                WHERE player_id = ? AND relation = ?
+                ORDER BY played_at DESC, id DESC
+                LIMIT 1
+                """,
+                (pid, relation),
+            ).fetchone()
+
+            encounters = int(agg["cnt"] or 0) if agg is not None else 0
+            wins = int(agg["wins"] or 0) if agg is not None else 0
+            losses = int(agg["losses"] or 0) if agg is not None else 0
+            nickname = (
+                fallback_nickname.strip()
+                or (str(p_row["last_nickname"]) if p_row is not None else pid)
+            )
+            prev_nicks = (
+                self._parse_prev_nicknames(p_row["previous_nicknames"])
+                if p_row is not None
+                else ()
+            )
+            last_result: MatchResult | None = None
+            last_sf: int | None = None
+            last_sa: int | None = None
+            last_at: datetime | None = None
+            if last_row is not None:
+                last_result = "W" if last_row["result"] == "W" else "L"
+                last_sf = int(last_row["score_for"])
+                last_sa = int(last_row["score_against"])
+                last_at = _from_iso(last_row["played_at"])
+
+            return PlayerRoleStats(
+                player_id=pid,
+                nickname=nickname,
+                relation=relation,
+                encounters=encounters,
+                wins=wins,
+                losses=losses,
+                last_result=last_result,
+                last_score_for=last_sf,
+                last_score_against=last_sa,
+                last_played_at=last_at,
+                previous_nicknames=prev_nicks,
+            )
+
+    def get_all_players_h2h_summary(
+        self,
+        *,
+        playlist_id: int | None = None,
+        relation: PlayerRelation | None = None,
+        search: str = "",
+    ) -> list[PlayerHistorySummary]:
+        """List all known players ordered by most frequent encounters with opponent & teammate H2H."""
+        where_parts: list[str] = []
+        params: list[object] = []
+        if playlist_id is not None:
+            where_parts.append("e.playlist_id = ?")
+            params.append(playlist_id)
+        if relation is not None:
+            where_parts.append("e.relation = ?")
+            params.append(relation)
+        clean_q = search.strip().lower()
+        if clean_q:
+            like = f"%{clean_q}%"
+            where_parts.append(
+                "(LOWER(p.last_nickname) LIKE ? OR LOWER(p.previous_nicknames) LIKE ? OR LOWER(p.player_id) LIKE ?)"
+            )
+            params.extend([like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        sql = f"""
+            SELECT
+                p.player_id,
+                p.platform,
+                p.last_nickname,
+                p.previous_nicknames,
+                p.first_seen_at,
+                MAX(e.played_at) AS last_match_at,
+                COUNT(e.id) AS total_encounters,
+                SUM(CASE WHEN e.relation = 'opponent' AND e.result = 'W' THEN 1 ELSE 0 END) AS opp_wins,
+                SUM(CASE WHEN e.relation = 'opponent' AND e.result = 'L' THEN 1 ELSE 0 END) AS opp_losses,
+                SUM(CASE WHEN e.relation = 'teammate' AND e.result = 'W' THEN 1 ELSE 0 END) AS mate_wins,
+                SUM(CASE WHEN e.relation = 'teammate' AND e.result = 'L' THEN 1 ELSE 0 END) AS mate_losses
+            FROM players p
+            INNER JOIN player_encounters e ON e.player_id = p.player_id
+            {where_sql}
+            GROUP BY p.player_id
+            ORDER BY total_encounters DESC, last_match_at DESC, p.last_nickname COLLATE NOCASE ASC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            summaries: list[PlayerHistorySummary] = []
+            for row in rows:
+                pid = str(row["player_id"])
+                last_row = self._conn.execute(
+                    """
+                    SELECT result, relation
+                    FROM player_encounters
+                    WHERE player_id = ?
+                    ORDER BY played_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (pid,),
+                ).fetchone()
+                last_res: MatchResult | None = None
+                last_rel: PlayerRelation | None = None
+                if last_row is not None:
+                    last_res = "W" if last_row["result"] == "W" else "L"
+                    last_rel = "teammate" if last_row["relation"] == "teammate" else "opponent"
+
+                summaries.append(
+                    PlayerHistorySummary(
+                        player_id=pid,
+                        platform=str(row["platform"] or ""),
+                        last_nickname=str(row["last_nickname"]),
+                        previous_nicknames=self._parse_prev_nicknames(row["previous_nicknames"]),
+                        total_encounters=int(row["total_encounters"] or 0),
+                        opp_wins=int(row["opp_wins"] or 0),
+                        opp_losses=int(row["opp_losses"] or 0),
+                        mate_wins=int(row["mate_wins"] or 0),
+                        mate_losses=int(row["mate_losses"] or 0),
+                        first_seen_at=_from_iso(row["first_seen_at"]),
+                        last_seen_at=_from_iso(row["last_match_at"]),
+                        last_result=last_res,
+                        last_relation=last_rel,
+                    )
+                )
+            return summaries
+
+    def get_player_encounters(
+        self,
+        player_id: str,
+        *,
+        playlist_id: int | None = None,
+    ) -> list[PlayerEncounterRecord]:
+        """Return chronological (newest-first) encounters with a specific player."""
+        sql = """
+            SELECT id, match_id, match_guid, player_id, nickname_at_match,
+                   playlist_id, relation, result, score_for, score_against, played_at
+            FROM player_encounters
+            WHERE player_id = ?
+        """
+        params: list[object] = [player_id.strip()]
+        if playlist_id is not None:
+            sql += " AND playlist_id = ?"
+            params.append(playlist_id)
+        sql += " ORDER BY played_at DESC, id DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            out: list[PlayerEncounterRecord] = []
+            for row in rows:
+                rel: PlayerRelation = (
+                    "teammate" if row["relation"] == "teammate" else "opponent"
+                )
+                res: MatchResult = "W" if row["result"] == "W" else "L"
+                out.append(
+                    PlayerEncounterRecord(
+                        id=int(row["id"]),
+                        match_id=int(row["match_id"]) if row["match_id"] is not None else None,
+                        match_guid=str(row["match_guid"]),
+                        player_id=str(row["player_id"]),
+                        nickname_at_match=str(row["nickname_at_match"]),
+                        playlist_id=int(row["playlist_id"]),
+                        relation=rel,
+                        result=res,
+                        score_for=int(row["score_for"]),
+                        score_against=int(row["score_against"]),
+                        played_at=_from_iso(row["played_at"]),
+                    )
+                )
+            return out

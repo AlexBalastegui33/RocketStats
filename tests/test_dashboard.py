@@ -169,8 +169,9 @@ def test_dashboard_window_renders_filters_by_calendar_day_and_switches_playlist(
 
         # Select one played day on calendar -> table filters to that day only
         latest_day = max(win._dataset.day_activities.keys())  # type: ignore[union-attr]
+        expected_day_matches = win._dataset.day_activities[latest_day].matches  # type: ignore[union-attr]
         win._calendar._on_day_clicked(latest_day)
-        assert win._table.rowCount() == 2
+        assert win._table.rowCount() == expected_day_matches
         assert win._clear_day_btn.isHidden() is False
 
         # Clear day filter -> all 4 matches return

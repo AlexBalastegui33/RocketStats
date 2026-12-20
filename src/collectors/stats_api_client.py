@@ -10,7 +10,16 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 from src.diagnostics import get_logger
-from src.models import PLAYLISTS, MatchEndedEvent, MatchResult, MatchStartedEvent, utc_now
+from src.models import (
+    PLAYLISTS,
+    LobbyPlayerInfo,
+    LobbyRosterEvent,
+    MatchEndedEvent,
+    MatchResult,
+    MatchStartedEvent,
+    PlayerRelation,
+    utc_now,
+)
 
 _PLAYLIST_NAME_MAP: dict[str, int] = {
     "1v1": 10,
@@ -351,6 +360,50 @@ def _extract_player_score(player: dict[str, Any]) -> int:
     return val if val is not None else 0
 
 
+def _extract_player_name(player: dict[str, Any]) -> str:
+    for key in ("Name", "name", "PlayerName", "player_name"):
+        raw = player.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def _extract_player_id(player: dict[str, Any], fallback_name: str) -> str:
+    for key in (
+        "PrimaryId",
+        "primary_id",
+        "UniqueId",
+        "unique_id",
+        "OnlineId",
+        "online_id",
+        "PlayerId",
+        "player_id",
+        "Id",
+        "id",
+    ):
+        raw = player.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        cleaned = str(raw).strip()
+        if cleaned and cleaned not in ("0", "None", "null"):
+            return cleaned
+    return f"name:{fallback_name.strip().lower()}" if fallback_name.strip() else ""
+
+
+def _extract_platform_from_id(player_id: str) -> str:
+    if "|" in player_id:
+        return player_id.split("|", 1)[0].strip()
+    return ""
+
+
+def _is_bot_player(player: dict[str, Any]) -> bool:
+    for key in ("bBot", "IsBot", "is_bot", "Bot", "bot"):
+        val = player.get(key)
+        if isinstance(val, bool) and val:
+            return True
+    return False
+
+
 def _extract_is_mvp(
     payload: dict[str, Any],
     result: MatchResult,
@@ -506,6 +559,11 @@ class StatsApiSessionTracker:
         self._current_match_guid: str | None = None
         self._match_started_real_play: bool = False
         self._emitted_end_guids: set[str] = set()
+        self._lobby_players_by_id: dict[str, LobbyPlayerInfo] = {}
+        self._last_emitted_roster_sig: tuple[str, ...] = ()
+        self._pending_lobby_roster: LobbyRosterEvent | None = None
+        self._kickoff_emitted_guids: set[str] = set()
+        self._pending_kickoff_guid: str | None = None
 
     def _reset_active_match(self) -> None:
         self._last_players = []
@@ -514,6 +572,89 @@ class StatsApiSessionTracker:
         self._last_playlist_id = None
         self._current_match_guid = None
         self._match_started_real_play = False
+        self._lobby_players_by_id = {}
+        self._last_emitted_roster_sig = ()
+        self._pending_lobby_roster = None
+        self._pending_kickoff_guid = None
+
+    def pop_pending_lobby_roster(self) -> LobbyRosterEvent | None:
+        evt = self._pending_lobby_roster
+        self._pending_lobby_roster = None
+        return evt
+
+    def pop_pending_kickoff_guid(self) -> str | None:
+        guid = self._pending_kickoff_guid
+        self._pending_kickoff_guid = None
+        return guid
+
+    def _refresh_lobby_players(self, players: list[dict[str, Any]]) -> None:
+        """Accumulate non-local players (teammates & opponents) for active online matches."""
+        if not self._current_match_guid or self._local_team_num not in (0, 1):
+            return
+        if self._last_playlist_id is not None and self._last_playlist_id not in PLAYLISTS:
+            return
+
+        local_p = _find_local_player(players, local_player_name=self._local_player_name)
+        local_name_low = self._local_player_name.strip().lower()
+        local_id = (
+            _extract_player_id(local_p, _extract_player_name(local_p))
+            if local_p is not None
+            else ""
+        )
+
+        for entry in players:
+            if not isinstance(entry, dict) or _is_bot_player(entry):
+                continue
+            if entry is local_p or entry.get("IsLocal") or entry.get("is_local") or entry.get("bIsLocal"):
+                continue
+            name = _extract_player_name(entry)
+            if not name:
+                continue
+            if local_name_low and name.lower() == local_name_low:
+                continue
+            pid = _extract_player_id(entry, name)
+            if not pid or (local_id and pid == local_id):
+                continue
+            team_num = _extract_player_team(entry)
+            if team_num not in (0, 1):
+                continue
+            relation: PlayerRelation = "teammate" if team_num == self._local_team_num else "opponent"
+            self._lobby_players_by_id[pid] = LobbyPlayerInfo(
+                player_id=pid,
+                nickname=name,
+                relation=relation,
+                platform=_extract_platform_from_id(pid),
+            )
+
+        if not self._lobby_players_by_id:
+            return
+
+        teammates = tuple(
+            p for p in self._lobby_players_by_id.values() if p.relation == "teammate"
+        )
+        opponents = tuple(
+            p for p in self._lobby_players_by_id.values() if p.relation == "opponent"
+        )
+        sig = tuple(
+            sorted(f"{p.relation}:{p.player_id}:{p.nickname}" for p in self._lobby_players_by_id.values())
+        )
+        if sig != self._last_emitted_roster_sig and self._current_match_guid not in self._kickoff_emitted_guids:
+            self._last_emitted_roster_sig = sig
+            self._pending_lobby_roster = LobbyRosterEvent(
+                match_guid=self._current_match_guid,
+                playlist_id=self._last_playlist_id,
+                teammates=teammates,
+                opponents=opponents,
+                timestamp=utc_now(),
+            )
+
+    def _mark_kickoff_started(self) -> None:
+        if (
+            self._current_match_guid
+            and self._current_match_guid not in self._kickoff_emitted_guids
+        ):
+            self._kickoff_emitted_guids.add(self._current_match_guid)
+            self._pending_kickoff_guid = self._current_match_guid
 
     def set_local_player_name(self, name: str) -> None:
         self._local_player_name = name.strip()
@@ -554,9 +695,20 @@ class StatsApiSessionTracker:
                 self._current_match_guid = guid
             if self._current_match_guid and (guid is None or guid == self._current_match_guid):
                 self._match_started_real_play = True
+                self._mark_kickoff_started()
             return None
 
         if event_name in ("updatestate", "update_state"):
+            pl = _extract_playlist_id(merged)
+            if pl is not None:
+                self._last_playlist_id = pl
+
+            guid_raw = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
+            if guid_raw:
+                guid_str = str(guid_raw).strip()
+                if guid_str:
+                    self._current_match_guid = guid_str
+
             players = _extract_players_list(merged)
             if players:
                 self._last_players = players
@@ -565,6 +717,7 @@ class StatsApiSessionTracker:
                 )
                 if local_p is not None:
                     self._local_team_num = _extract_player_team(local_p)
+                self._refresh_lobby_players(players)
 
             teams = _extract_teams_list(merged)
             if teams:
@@ -582,21 +735,12 @@ class StatsApiSessionTracker:
                         )
                         if sc is not None and sc > 0:
                             self._match_started_real_play = True
+                            self._mark_kickoff_started()
 
-            pl = _extract_playlist_id(merged)
-            if pl is not None:
-                self._last_playlist_id = pl
-
-            guid_raw = merged.get("MatchGuid") or merged.get("MatchGUID") or merged.get("match_guid")
-            if guid_raw:
-                guid_str = str(guid_raw).strip()
-                if guid_str:
-                    self._current_match_guid = guid_str
-
-            # Detect genuine match progression (clock ticked >=15s from 5:00 or overtime)
-            # so canceled matches at 5:00 are never misclassified as abandoned losses.
+            # Detect kickoff end (TimeSeconds < 300) and genuine match progression (<=285s / OT).
             if merged.get("bOvertime") is True or merged.get("is_overtime") is True:
                 self._match_started_real_play = True
+                self._mark_kickoff_started()
             else:
                 time_raw = (
                     merged.get("TimeSeconds")
@@ -606,6 +750,8 @@ class StatsApiSessionTracker:
                 try:
                     if time_raw is not None and not isinstance(time_raw, bool):
                         time_val = float(time_raw)
+                        if 0.0 <= time_val <= 299.5:
+                            self._mark_kickoff_started()
                         if 0.0 <= time_val <= 285.0:
                             self._match_started_real_play = True
                 except (TypeError, ValueError):
@@ -631,8 +777,20 @@ class StatsApiSessionTracker:
                 evt = parse_stats_api_message(
                     synthetic, local_player_name=self._local_player_name
                 )
-                if isinstance(evt, MatchEndedEvent) and self._current_match_guid:
-                    self._emitted_end_guids.add(self._current_match_guid)
+                if isinstance(evt, MatchEndedEvent):
+                    if self._current_match_guid:
+                        self._emitted_end_guids.add(self._current_match_guid)
+                    if self._lobby_players_by_id:
+                        evt = MatchEndedEvent(
+                            playlist_id=evt.playlist_id,
+                            result=evt.result,
+                            score_for=evt.score_for,
+                            score_against=evt.score_against,
+                            match_guid=evt.match_guid or self._current_match_guid,
+                            is_mvp=evt.is_mvp,
+                            lobby_players=tuple(self._lobby_players_by_id.values()),
+                            timestamp=evt.timestamp,
+                        )
                 return evt
             return None
 
@@ -659,6 +817,17 @@ class StatsApiSessionTracker:
                     if guid_key in self._emitted_end_guids:
                         return None
                     self._emitted_end_guids.add(guid_key)
+                if self._lobby_players_by_id:
+                    evt = MatchEndedEvent(
+                        playlist_id=evt.playlist_id,
+                        result=evt.result,
+                        score_for=evt.score_for,
+                        score_against=evt.score_against,
+                        match_guid=guid_key,
+                        is_mvp=evt.is_mvp,
+                        lobby_players=tuple(self._lobby_players_by_id.values()),
+                        timestamp=evt.timestamp,
+                    )
             return evt
 
         if event_name in _MATCH_DESTROYED_EVENTS:
@@ -671,6 +840,7 @@ class StatsApiSessionTracker:
             had_real_play = self._match_started_real_play
             saved_teams = list(self._last_teams)
             saved_local_team = self._local_team_num
+            saved_lobby_players = tuple(self._lobby_players_by_id.values())
 
             self._reset_active_match()
 
@@ -705,6 +875,7 @@ class StatsApiSessionTracker:
                     score_against=score_against,
                     match_guid=guid_key,
                     is_mvp=False,
+                    lobby_players=saved_lobby_players,
                     timestamp=utc_now(),
                 )
             return None
@@ -750,6 +921,8 @@ class StatsApiClientWorker(QObject):
     match_started = Signal(object)  # MatchStartedEvent
     match_ended = Signal(object)  # MatchEndedEvent
     match_destroyed = Signal(str)  # match_guid ("" for offline/freeplay)
+    lobby_roster_updated = Signal(object)  # LobbyRosterEvent
+    kickoff_started = Signal(str)  # match_guid (countdown finished -> kickoff GO)
     connection_changed = Signal(bool)
 
     def __init__(
@@ -827,6 +1000,7 @@ class StatsApiClientWorker(QObject):
         logger = get_logger()
         buffer = ""
         logged_update_sample = False
+        logged_player_sample = False
         while not self._stop_event.is_set():
             try:
                 chunk = sock.recv(4096)
@@ -848,14 +1022,22 @@ class StatsApiClientWorker(QObject):
                 ev_low = ev_name.lower()
                 if ev_name:
                     if "updatestate" in ev_low or "update_state" in ev_low:
+                        flat = _flatten_envelope(payload)
                         if not logged_update_sample:
                             logged_update_sample = True
-                            flat = _flatten_envelope(payload)
                             logger.info(
                                 "[StatsAPI] Sample %s decoded_keys=%s",
                                 ev_name,
                                 sorted(k for k in flat.keys() if k not in ("Event", "Data", "event", "data")),
                             )
+                        if not logged_player_sample:
+                            p_list = _extract_players_list(flat)
+                            if p_list:
+                                logged_player_sample = True
+                                logger.info(
+                                    "[StatsAPI] Sample Player keys=%s",
+                                    sorted(p_list[0].keys()),
+                                )
                     elif "end" in ev_low or "created" in ev_low or "destroy" in ev_low:
                         logger.info(
                             "[StatsAPI] Raw %s: %s",
@@ -869,6 +1051,12 @@ class StatsApiClientWorker(QObject):
                         self._seen_debug_events.add(ev_name)
                         print(f"[DEBUG-STATSAPI] {ev_name}: {str(payload)[:400]}", flush=True)
                 event = self._tracker.process_message(payload)
+                roster_evt = self._tracker.pop_pending_lobby_roster()
+                if roster_evt is not None:
+                    self.lobby_roster_updated.emit(roster_evt)
+                kickoff_guid = self._tracker.pop_pending_kickoff_guid()
+                if kickoff_guid is not None:
+                    self.kickoff_started.emit(kickoff_guid)
                 norm_ev = ev_low.split(":", 1)[1].strip() if ":" in ev_low else ev_low
                 if norm_ev in _MATCH_DESTROYED_EVENTS:
                     flat_destroy = _flatten_envelope(payload)

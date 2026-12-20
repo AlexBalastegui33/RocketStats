@@ -34,9 +34,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -52,7 +54,14 @@ from src.dashboard_analytics import (
     build_dashboard_dataset,
 )
 from src.database import TrackerDatabase
-from src.models import MatchRecord, format_mmr_delta
+from src.models import (
+    MatchRecord,
+    PlayerEncounterRecord,
+    PlayerHistorySummary,
+    PlayerRelation,
+    format_mmr_delta,
+    playlist_short_name,
+)
 from src.rank_thresholds import (
     DIV_ROMAN,
     division_label,
@@ -833,6 +842,553 @@ class _PeriodStatCard(QFrame):
             self._meta_lbl.setText("Solo lecturas de MMR")
 
 
+def _format_h2h_cell(wins: int, losses: int) -> tuple[str, str]:
+    total = wins + losses
+    if total <= 0:
+        return "—", TEXT_MUTED
+    pct = round((wins / total) * 100)
+    if wins > losses:
+        color = COLOR_POS
+    elif losses > wins:
+        color = COLOR_NEG
+    else:
+        color = TEXT_PRIMARY
+    return f"{wins}-{losses} · {pct}%", color
+
+
+class _PlayerKpiCard(QFrame):
+    """Compact summary card for the Rivales y Compañeros overview row."""
+
+    def __init__(self, eyebrow: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("dashCard")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+
+        self._eyebrow = QLabel(eyebrow, self)
+        self._eyebrow.setObjectName("cardEyebrow")
+        layout.addWidget(self._eyebrow)
+
+        self._value = QLabel("—", self)
+        self._value.setObjectName("h2hKpiValue")
+        layout.addWidget(self._value)
+
+        self._meta = QLabel("Sin datos", self)
+        self._meta.setObjectName("kpiMeta")
+        layout.addWidget(self._meta)
+
+    def set_content(self, value: str, meta: str, *, value_color: str = TEXT_PRIMARY) -> None:
+        self._value.setText(value)
+        self._value.setStyleSheet(f"color: {value_color};")
+        self._meta.setText(meta)
+
+
+class _RoleH2HBox(QFrame):
+    """Compact H2H summary block for a single role (Rival or Compañero)."""
+
+    def __init__(self, title: str, accent_color: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("dashSubCard")
+        self._accent_color = accent_color
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(3)
+
+        hdr = QLabel(title, self)
+        hdr.setObjectName("cardEyebrow")
+        hdr.setStyleSheet(f"color: {accent_color};")
+        layout.addWidget(hdr)
+
+        self._record_lbl = QLabel("—", self)
+        self._record_lbl.setObjectName("h2hDetailRecord")
+        layout.addWidget(self._record_lbl)
+
+        self._meta_lbl = QLabel("Sin enfrentamientos", self)
+        self._meta_lbl.setObjectName("mutedCaption")
+        layout.addWidget(self._meta_lbl)
+
+    def set_record(self, wins: int, losses: int) -> None:
+        total = wins + losses
+        if total <= 0:
+            self._record_lbl.setText("—")
+            self._record_lbl.setStyleSheet(f"color: {TEXT_MUTED};")
+            self._meta_lbl.setText("0 partidos")
+            return
+        pct = round((wins / total) * 100)
+        color = COLOR_POS if wins > losses else (COLOR_NEG if losses > wins else TEXT_PRIMARY)
+        self._record_lbl.setText(f"{wins}W - {losses}L  ({pct}%)")
+        self._record_lbl.setStyleSheet(f"color: {color};")
+        unit = "partido" if total == 1 else "partidos"
+        self._meta_lbl.setText(f"{total} {unit}")
+
+
+class PlayersH2HWidget(QWidget):
+    """Desktop analytics page for Rivales y Compañeros (most seen players & H2H)."""
+
+    def __init__(self, db: TrackerDatabase, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._db = db
+        self._relation_filter: PlayerRelation | None = None
+        self._playlist_filter: int | None = None
+        self._summaries: list[PlayerHistorySummary] = []
+        self._selected_player_id: str | None = None
+        self._rel_buttons: dict[PlayerRelation | None, QPushButton] = {}
+        self._pl_buttons: dict[int | None, QPushButton] = {}
+
+        self._build_ui()
+        self._sync_filter_checks()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
+
+        # Row 1: 4 compact KPI summary cards
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(12)
+        self._kpi_total = _PlayerKpiCard("JUGADORES REGISTRADOS", self)
+        self._kpi_top = _PlayerKpiCard("MÁS FRECUENTE", self)
+        self._kpi_rival = _PlayerKpiCard("RIVAL MÁS REPETIDO", self)
+        self._kpi_mate = _PlayerKpiCard("COMPAÑERO MÁS REPETIDO", self)
+        kpi_row.addWidget(self._kpi_total, 1)
+        kpi_row.addWidget(self._kpi_top, 1)
+        kpi_row.addWidget(self._kpi_rival, 1)
+        kpi_row.addWidget(self._kpi_mate, 1)
+        root.addLayout(kpi_row)
+
+        # Row 2: Search + Relation + Playlist filter bar
+        filter_card = QFrame(self)
+        filter_card.setObjectName("dashCard")
+        f_layout = QHBoxLayout(filter_card)
+        f_layout.setContentsMargins(14, 10, 14, 10)
+        f_layout.setSpacing(10)
+
+        self._search_edit = QLineEdit(filter_card)
+        self._search_edit.setObjectName("searchInput")
+        self._search_edit.setPlaceholderText("Buscar por nickname o ID...")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.setMinimumWidth(220)
+        self._search_edit.textChanged.connect(lambda _t: self.refresh_data())
+        f_layout.addWidget(self._search_edit, 1)
+
+        rel_bar = QFrame(filter_card)
+        rel_bar.setObjectName("segmentedBar")
+        rel_lay = QHBoxLayout(rel_bar)
+        rel_lay.setContentsMargins(3, 3, 3, 3)
+        rel_lay.setSpacing(3)
+        for rel_val, label in (
+            (None, "Todos"),
+            ("opponent", "Rivales"),
+            ("teammate", "Compañeros"),
+        ):
+            btn = QPushButton(label, rel_bar)
+            btn.setObjectName("rangeBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, r=rel_val: self.set_relation_filter(r))
+            rel_lay.addWidget(btn)
+            self._rel_buttons[rel_val] = btn
+        f_layout.addWidget(rel_bar)
+
+        pl_bar = QFrame(filter_card)
+        pl_bar.setObjectName("segmentedBar")
+        pl_lay = QHBoxLayout(pl_bar)
+        pl_lay.setContentsMargins(3, 3, 3, 3)
+        pl_lay.setSpacing(3)
+        for pl_val, label in (
+            (None, "Todas"),
+            (11, "2v2"),
+            (13, "3v3"),
+            (10, "1v1"),
+        ):
+            btn = QPushButton(label, pl_bar)
+            btn.setObjectName("rangeBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, p=pl_val: self.set_playlist_filter(p))
+            pl_lay.addWidget(btn)
+            self._pl_buttons[pl_val] = btn
+        f_layout.addWidget(pl_bar)
+
+        root.addWidget(filter_card)
+
+        # Row 3: Split Players List (left) + Selected Player H2H Detail (right)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        # Left card: Players table
+        list_card = QFrame(self)
+        list_card.setObjectName("dashCard")
+        list_v = QVBoxLayout(list_card)
+        list_v.setContentsMargins(16, 14, 16, 14)
+        list_v.setSpacing(8)
+
+        list_hdr = QHBoxLayout()
+        self._list_title = QLabel("Jugadores más frecuentes", list_card)
+        self._list_title.setObjectName("sectionTitle")
+        list_hdr.addWidget(self._list_title)
+        list_hdr.addStretch(1)
+        list_hint = QLabel("Ordenado por veces cruzado", list_card)
+        list_hint.setObjectName("mutedCaption")
+        list_hdr.addWidget(list_hint)
+        list_v.addLayout(list_hdr)
+
+        self._players_table = QTableWidget(0, 5, list_card)
+        self._players_table.setObjectName("playersTable")
+        self._players_table.setHorizontalHeaderLabels(
+            ["Jugador", "Veces", "H2H Rival", "H2H Comp.", "Última vez"]
+        )
+        self._players_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._players_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._players_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._players_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._players_table.setShowGrid(False)
+        self._players_table.setAlternatingRowColors(False)
+        self._players_table.setWordWrap(False)
+        self._players_table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._players_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._players_table.verticalHeader().setVisible(False)
+        self._players_table.verticalHeader().setDefaultSectionSize(34)
+        self._players_table.currentCellChanged.connect(self._on_player_row_changed)
+
+        phdr = self._players_table.horizontalHeader()
+        phdr.setHighlightSections(False)
+        phdr.setStretchLastSection(False)
+        phdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        phdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        phdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        phdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        phdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        list_v.addWidget(self._players_table, 1)
+
+        self._empty_players_lbl = QLabel(
+            "Todavía no hay rivales ni compañeros registrados.\n"
+            "Juega un partido con RocketStats activo para empezar a guardar el historial H2H.",
+            list_card,
+        )
+        self._empty_players_lbl.setObjectName("mutedCaption")
+        self._empty_players_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_players_lbl.setWordWrap(True)
+        self._empty_players_lbl.setVisible(False)
+        list_v.addWidget(self._empty_players_lbl)
+
+        body.addWidget(list_card, 12)
+
+        # Right card: Selected player H2H detail
+        detail_card = QFrame(self)
+        detail_card.setObjectName("dashCard")
+        detail_card.setMinimumWidth(376)
+        det_v = QVBoxLayout(detail_card)
+        det_v.setContentsMargins(16, 14, 16, 14)
+        det_v.setSpacing(10)
+
+        det_top = QHBoxLayout()
+        det_top.setSpacing(8)
+        self._det_name_lbl = QLabel("Selecciona un jugador", detail_card)
+        self._det_name_lbl.setObjectName("h2hDetailName")
+        det_top.addWidget(self._det_name_lbl, 1)
+
+        self._det_platform_lbl = QLabel("", detail_card)
+        self._det_platform_lbl.setObjectName("versionBadge")
+        self._det_platform_lbl.setVisible(False)
+        det_top.addWidget(self._det_platform_lbl)
+        det_v.addLayout(det_top)
+
+        self._det_prev_lbl = QLabel("", detail_card)
+        self._det_prev_lbl.setObjectName("mutedCaption")
+        self._det_prev_lbl.setWordWrap(True)
+        self._det_prev_lbl.setVisible(False)
+        det_v.addWidget(self._det_prev_lbl)
+
+        roles_row = QHBoxLayout()
+        roles_row.setSpacing(8)
+        self._box_rival = _RoleH2HBox("COMO RIVAL", "#F87171", detail_card)
+        self._box_mate = _RoleH2HBox("COMO COMPAÑERO", ACCENT_BLUE, detail_card)
+        roles_row.addWidget(self._box_rival, 1)
+        roles_row.addWidget(self._box_mate, 1)
+        det_v.addLayout(roles_row)
+
+        enc_hdr = QLabel("Historial de partidos", detail_card)
+        enc_hdr.setObjectName("sectionTitle")
+        det_v.addWidget(enc_hdr)
+
+        self._enc_table = QTableWidget(0, 5, detail_card)
+        self._enc_table.setObjectName("matchesTable")
+        self._enc_table.setHorizontalHeaderLabels(["Fecha", "Modo", "Rol", "Res.", "Marcador"])
+        self._enc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._enc_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._enc_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._enc_table.setShowGrid(False)
+        self._enc_table.setAlternatingRowColors(False)
+        self._enc_table.setWordWrap(False)
+        self._enc_table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._enc_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._enc_table.verticalHeader().setVisible(False)
+        self._enc_table.verticalHeader().setDefaultSectionSize(30)
+
+        ehdr = self._enc_table.horizontalHeader()
+        ehdr.setHighlightSections(False)
+        ehdr.setStretchLastSection(True)
+        ehdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        ehdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        ehdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        ehdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        ehdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        det_v.addWidget(self._enc_table, 1)
+
+        self._empty_det_lbl = QLabel("Elige un jugador de la lista para ver su historial H2H.", detail_card)
+        self._empty_det_lbl.setObjectName("mutedCaption")
+        self._empty_det_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_det_lbl.setWordWrap(True)
+        det_v.addWidget(self._empty_det_lbl)
+
+        body.addWidget(detail_card, 10)
+        root.addLayout(body, 1)
+
+    def set_relation_filter(self, relation: PlayerRelation | None) -> None:
+        self._relation_filter = relation
+        self._sync_filter_checks()
+        self.refresh_data()
+
+    def set_playlist_filter(self, playlist_id: int | None) -> None:
+        self._playlist_filter = playlist_id
+        self._sync_filter_checks()
+        self.refresh_data()
+
+    def _sync_filter_checks(self) -> None:
+        for rel_val, btn in self._rel_buttons.items():
+            btn.setChecked(rel_val == self._relation_filter)
+        for pl_val, btn in self._pl_buttons.items():
+            btn.setChecked(pl_val == self._playlist_filter)
+
+    def refresh_data(self) -> None:
+        search = self._search_edit.text().strip()
+        # Global KPIs for current playlist filter (ignoring search/relation so overview stays informative)
+        all_for_kpi = self._db.get_all_players_h2h_summary(playlist_id=self._playlist_filter)
+        self._render_kpis(all_for_kpi)
+
+        self._summaries = self._db.get_all_players_h2h_summary(
+            playlist_id=self._playlist_filter,
+            relation=self._relation_filter,
+            search=search,
+        )
+        self._render_players_table()
+
+    def _render_kpis(self, summaries: list[PlayerHistorySummary]) -> None:
+        if not summaries:
+            self._kpi_total.set_content("0", "Sin cruces registrados", value_color=TEXT_MUTED)
+            self._kpi_top.set_content("—", "Sin datos", value_color=TEXT_MUTED)
+            self._kpi_rival.set_content("—", "Sin datos", value_color=TEXT_MUTED)
+            self._kpi_mate.set_content("—", "Sin datos", value_color=TEXT_MUTED)
+            return
+
+        total_enc = sum(s.total_encounters for s in summaries)
+        self._kpi_total.set_content(
+            str(len(summaries)),
+            f"{total_enc} cruces registrados",
+            value_color=TEXT_PRIMARY,
+        )
+
+        top = summaries[0]
+        self._kpi_top.set_content(
+            top.last_nickname,
+            f"{top.total_encounters} veces cruzado",
+            value_color=ACCENT_BLUE,
+        )
+
+        rivals = [s for s in summaries if s.opp_total > 0]
+        if rivals:
+            top_r = max(rivals, key=lambda s: (s.opp_total, s.last_seen_at))
+            r_txt, r_col = _format_h2h_cell(top_r.opp_wins, top_r.opp_losses)
+            self._kpi_rival.set_content(
+                top_r.last_nickname,
+                f"{top_r.opp_total}x  ·  {r_txt}",
+                value_color=r_col,
+            )
+        else:
+            self._kpi_rival.set_content("—", "Sin rivales registrados", value_color=TEXT_MUTED)
+
+        mates = [s for s in summaries if s.mate_total > 0]
+        if mates:
+            top_m = max(mates, key=lambda s: (s.mate_total, s.last_seen_at))
+            m_txt, m_col = _format_h2h_cell(top_m.mate_wins, top_m.mate_losses)
+            self._kpi_mate.set_content(
+                top_m.last_nickname,
+                f"{top_m.mate_total}x  ·  {m_txt}",
+                value_color=m_col,
+            )
+        else:
+            self._kpi_mate.set_content("—", "Sin compañeros registrados", value_color=TEXT_MUTED)
+
+    def _render_players_table(self) -> None:
+        self._players_table.blockSignals(True)
+        try:
+            self._list_title.setText(f"Jugadores más frecuentes ({len(self._summaries)})")
+            has_rows = len(self._summaries) > 0
+            self._players_table.setVisible(has_rows)
+            self._empty_players_lbl.setVisible(not has_rows)
+            self._players_table.setRowCount(len(self._summaries))
+
+            mono = QFont("Cascadia Mono", 8.6)
+            mono_bold = QFont("Cascadia Mono", 8.6, QFont.Weight.Bold)
+            name_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+
+            selected_row = -1
+            for r_idx, s in enumerate(self._summaries):
+                if self._selected_player_id == s.player_id:
+                    selected_row = r_idx
+
+                name_item = QTableWidgetItem(s.last_nickname)
+                name_item.setFont(name_font)
+                name_item.setForeground(QColor(TEXT_PRIMARY))
+                tip_parts = [s.last_nickname]
+                if s.platform:
+                    tip_parts.append(f"Plataforma: {s.platform}")
+                if s.previous_nicknames:
+                    tip_parts.append(f"Nombres previos: {', '.join(s.previous_nicknames)}")
+                name_item.setToolTip("\n".join(tip_parts))
+                self._players_table.setItem(r_idx, 0, name_item)
+
+                cnt_item = QTableWidgetItem(f"{s.total_encounters}x")
+                cnt_item.setFont(mono_bold)
+                cnt_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                cnt_item.setForeground(QColor(ACCENT_BLUE if s.total_encounters >= 2 else TEXT_SECONDARY))
+                self._players_table.setItem(r_idx, 1, cnt_item)
+
+                opp_txt, opp_col = _format_h2h_cell(s.opp_wins, s.opp_losses)
+                opp_item = QTableWidgetItem(opp_txt)
+                opp_item.setFont(mono)
+                opp_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                opp_item.setForeground(QColor(opp_col))
+                self._players_table.setItem(r_idx, 2, opp_item)
+
+                mate_txt, mate_col = _format_h2h_cell(s.mate_wins, s.mate_losses)
+                mate_item = QTableWidgetItem(mate_txt)
+                mate_item.setFont(mono)
+                mate_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                mate_item.setForeground(QColor(mate_col))
+                self._players_table.setItem(r_idx, 3, mate_item)
+
+                last_item = QTableWidgetItem(_format_local_datetime(s.last_seen_at))
+                last_item.setForeground(QColor(TEXT_SECONDARY))
+                self._players_table.setItem(r_idx, 4, last_item)
+
+            if has_rows:
+                if selected_row < 0:
+                    selected_row = 0
+                self._players_table.selectRow(selected_row)
+                self._selected_player_id = self._summaries[selected_row].player_id
+            else:
+                self._selected_player_id = None
+        finally:
+            self._players_table.blockSignals(False)
+
+        self._render_selected_detail()
+
+    def _on_player_row_changed(self, current_row: int, _c: int, _pr: int, _pc: int) -> None:
+        if 0 <= current_row < len(self._summaries):
+            self._selected_player_id = self._summaries[current_row].player_id
+        else:
+            self._selected_player_id = None
+        self._render_selected_detail()
+
+    def _render_selected_detail(self) -> None:
+        summary = next(
+            (s for s in self._summaries if s.player_id == self._selected_player_id),
+            None,
+        )
+        if summary is None:
+            self._det_name_lbl.setText("Selecciona un jugador")
+            self._det_platform_lbl.setVisible(False)
+            self._det_prev_lbl.setVisible(False)
+            self._box_rival.set_record(0, 0)
+            self._box_mate.set_record(0, 0)
+            self._enc_table.setRowCount(0)
+            self._enc_table.setVisible(False)
+            self._empty_det_lbl.setVisible(True)
+            return
+
+        self._det_name_lbl.setText(summary.last_nickname)
+        if summary.platform:
+            self._det_platform_lbl.setText(summary.platform)
+            self._det_platform_lbl.setVisible(True)
+        else:
+            self._det_platform_lbl.setVisible(False)
+
+        if summary.previous_nicknames:
+            self._det_prev_lbl.setText(
+                f"Antes conocido como: {', '.join(summary.previous_nicknames)}"
+            )
+            self._det_prev_lbl.setVisible(True)
+        else:
+            self._det_prev_lbl.setVisible(False)
+
+        # Fetch full player summary for current playlist (so both Rival & Teammate H2H show
+        # accurately even when relation filter is active)
+        encounters = self._db.get_player_encounters(
+            summary.player_id,
+            playlist_id=self._playlist_filter,
+        )
+        opp_w = sum(1 for e in encounters if e.relation == "opponent" and e.result == "W")
+        opp_l = sum(1 for e in encounters if e.relation == "opponent" and e.result == "L")
+        mate_w = sum(1 for e in encounters if e.relation == "teammate" and e.result == "W")
+        mate_l = sum(1 for e in encounters if e.relation == "teammate" and e.result == "L")
+        self._box_rival.set_record(opp_w, opp_l)
+        self._box_mate.set_record(mate_w, mate_l)
+
+        if self._relation_filter is not None:
+            shown = [e for e in encounters if e.relation == self._relation_filter]
+        else:
+            shown = encounters
+
+        self._enc_table.setRowCount(len(shown))
+        has_enc = len(shown) > 0
+        self._enc_table.setVisible(has_enc)
+        self._empty_det_lbl.setVisible(not has_enc)
+
+        mono = QFont("Cascadia Mono", 8.2)
+        mono_bold = QFont("Cascadia Mono", 8.2, QFont.Weight.Bold)
+        for idx, enc in enumerate(shown):
+            self._populate_encounter_row(idx, enc, mono, mono_bold)
+
+    def _populate_encounter_row(
+        self,
+        row_idx: int,
+        enc: PlayerEncounterRecord,
+        mono: QFont,
+        mono_bold: QFont,
+    ) -> None:
+        date_item = QTableWidgetItem(_format_local_datetime(enc.played_at))
+        date_item.setForeground(QColor(TEXT_SECONDARY))
+        self._enc_table.setItem(row_idx, 0, date_item)
+
+        pl_txt = playlist_short_name(enc.playlist_id)
+        pl_item = QTableWidgetItem(pl_txt)
+        pl_item.setFont(mono)
+        pl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        pl_item.setForeground(QColor(TEXT_SECONDARY))
+        self._enc_table.setItem(row_idx, 1, pl_item)
+
+        role_txt = "Compañero" if enc.relation == "teammate" else "Rival"
+        role_item = QTableWidgetItem(role_txt)
+        role_item.setForeground(QColor(ACCENT_BLUE if enc.relation == "teammate" else "#FCA5A5"))
+        role_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._enc_table.setItem(row_idx, 2, role_item)
+
+        res_item = QTableWidgetItem("WIN" if enc.result == "W" else "LOSS")
+        res_item.setFont(mono_bold)
+        res_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        res_item.setForeground(QColor(COLOR_POS if enc.result == "W" else COLOR_NEG))
+        self._enc_table.setItem(row_idx, 3, res_item)
+
+        score_item = QTableWidgetItem(f"{enc.score_for} - {enc.score_against}")
+        score_item.setFont(mono)
+        score_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        score_item.setForeground(QColor(TEXT_PRIMARY))
+        self._enc_table.setItem(row_idx, 4, score_item)
+
+
 class DashboardWindow(QMainWindow):
     """Minimalist dark desktop analytics window for RocketStats."""
 
@@ -853,6 +1409,9 @@ class DashboardWindow(QMainWindow):
         self._dataset: DashboardDataset | None = None
         self._playlist_buttons: dict[int, QPushButton] = {}
         self._range_buttons: dict[int | None, QPushButton] = {}
+        self._nav_buttons: dict[int, QPushButton] = {}
+        self._active_page: int = 0
+        self._sidebar_open: bool = False
 
         self.setWindowTitle("RocketStats — Panel de Estadísticas")
         self.setWindowIcon(create_tray_icon(active=True))
@@ -868,7 +1427,64 @@ class DashboardWindow(QMainWindow):
         central.setObjectName("dashRoot")
         self.setCentralWidget(central)
 
-        root = QVBoxLayout(central)
+        shell = QHBoxLayout(central)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+
+        # ---- Collapsible Left Sidebar (extensible tools menu) ----
+        self._sidebar = QFrame(central)
+        self._sidebar.setObjectName("dashSidebar")
+        self._sidebar.setFixedWidth(218)
+        self._sidebar.setVisible(False)
+
+        side_v = QVBoxLayout(self._sidebar)
+        side_v.setContentsMargins(14, 18, 14, 16)
+        side_v.setSpacing(6)
+
+        side_hdr = QHBoxLayout()
+        side_hdr.setSpacing(6)
+        side_title = QLabel("HERRAMIENTAS", self._sidebar)
+        side_title.setObjectName("cardEyebrow")
+        side_hdr.addWidget(side_title)
+        side_hdr.addStretch(1)
+
+        close_side_btn = QPushButton("✕", self._sidebar)
+        close_side_btn.setObjectName("sideCloseBtn")
+        close_side_btn.setFixedSize(24, 24)
+        close_side_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_side_btn.setToolTip("Cerrar menú lateral")
+        close_side_btn.clicked.connect(lambda _c=False: self.set_sidebar_open(False))
+        side_hdr.addWidget(close_side_btn)
+        side_v.addLayout(side_hdr)
+        side_v.addSpacing(8)
+
+        for page_idx, label in (
+            (0, "Resumen y MMR"),
+            (1, "Rivales y Compañeros"),
+        ):
+            nbtn = QPushButton(label, self._sidebar)
+            nbtn.setObjectName("sideNavBtn")
+            nbtn.setCheckable(True)
+            nbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            nbtn.clicked.connect(lambda _c=False, p=page_idx: self.select_page(p))
+            side_v.addWidget(nbtn)
+            self._nav_buttons[page_idx] = nbtn
+
+        side_v.addStretch(1)
+
+        side_foot = QLabel("Más herramientas\npróximamente", self._sidebar)
+        side_foot.setObjectName("mutedCaption")
+        side_foot.setWordWrap(True)
+        side_v.addWidget(side_foot)
+
+        shell.addWidget(self._sidebar)
+
+        # ---- Main Content Wrapper ----
+        content_wrap = QWidget(central)
+        content_wrap.setObjectName("dashContent")
+        shell.addWidget(content_wrap, 1)
+
+        root = QVBoxLayout(content_wrap)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(14)
 
@@ -876,20 +1492,29 @@ class DashboardWindow(QMainWindow):
         topbar = QHBoxLayout()
         topbar.setSpacing(12)
 
+        self._menu_btn = QPushButton("☰", content_wrap)
+        self._menu_btn.setObjectName("menuToggleBtn")
+        self._menu_btn.setFixedSize(34, 34)
+        self._menu_btn.setCheckable(True)
+        self._menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._menu_btn.setToolTip("Abrir / cerrar menú de herramientas")
+        self._menu_btn.clicked.connect(self.toggle_sidebar)
+        topbar.addWidget(self._menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
         brand_box = QVBoxLayout()
         brand_box.setSpacing(1)
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(8)
 
-        self._title_lbl = QLabel("RocketStats", central)
+        self._title_lbl = QLabel("RocketStats", content_wrap)
         self._title_lbl.setObjectName("appTitle")
         title_row.addWidget(self._title_lbl)
 
         ver_tag = get_installed_version()
         if not ver_tag.lower().startswith("v"):
             ver_tag = f"v{ver_tag}"
-        self._version_lbl = QLabel(ver_tag, central)
+        self._version_lbl = QLabel(ver_tag, content_wrap)
         self._version_lbl.setObjectName("versionBadge")
         title_row.addWidget(self._version_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
@@ -900,21 +1525,21 @@ class DashboardWindow(QMainWindow):
             if self._player_name
             else "Historial competitivo"
         )
-        self._subtitle_lbl = QLabel(subtitle_txt, central)
+        self._subtitle_lbl = QLabel(subtitle_txt, content_wrap)
         self._subtitle_lbl.setObjectName("mutedCaption")
         brand_box.addWidget(self._subtitle_lbl)
         topbar.addLayout(brand_box)
 
         topbar.addStretch(1)
 
-        # Playlist segmented selector
-        pl_bar = QFrame(central)
-        pl_bar.setObjectName("segmentedBar")
-        pl_layout = QHBoxLayout(pl_bar)
+        # Playlist segmented selector (visible on Resumen y MMR page)
+        self._pl_bar = QFrame(content_wrap)
+        self._pl_bar.setObjectName("segmentedBar")
+        pl_layout = QHBoxLayout(self._pl_bar)
         pl_layout.setContentsMargins(4, 4, 4, 4)
         pl_layout.setSpacing(4)
         for pid, short in ((11, "2v2"), (13, "3v3"), (10, "1v1")):
-            btn = QPushButton(short, pl_bar)
+            btn = QPushButton(short, self._pl_bar)
             btn.setObjectName("plTabBtn")
             btn.setCheckable(True)
             btn.setIconSize(QSize(18, 18))
@@ -922,11 +1547,11 @@ class DashboardWindow(QMainWindow):
             btn.clicked.connect(lambda _c=False, p=pid: self.select_playlist(p))
             pl_layout.addWidget(btn)
             self._playlist_buttons[pid] = btn
-        topbar.addWidget(pl_bar)
+        topbar.addWidget(self._pl_bar)
 
         topbar.addStretch(1)
 
-        self._refresh_btn = QPushButton("Actualizar", central)
+        self._refresh_btn = QPushButton("Actualizar", content_wrap)
         self._refresh_btn.setObjectName("ghostBtn")
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh_btn.clicked.connect(lambda _c=False: self.refresh_data())
@@ -934,12 +1559,22 @@ class DashboardWindow(QMainWindow):
 
         root.addLayout(topbar)
 
+        # ---- Stacked Tool Pages ----
+        self._pages = QStackedWidget(content_wrap)
+        root.addWidget(self._pages, 1)
+
+        # Page 0: Resumen y MMR (existing overview)
+        overview_page = QWidget(self._pages)
+        ov_root = QVBoxLayout(overview_page)
+        ov_root.setContentsMargins(0, 0, 0, 0)
+        ov_root.setSpacing(14)
+
         # ---- Row 1: Hero Latest MMR + 3 Rolling Period Cards ----
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(12)
 
         # Hero Card: Último MMR registrado
-        hero = QFrame(central)
+        hero = QFrame(overview_page)
         hero.setObjectName("dashCard")
         hero_layout = QHBoxLayout(hero)
         hero_layout.setContentsMargins(18, 14, 18, 14)
@@ -997,17 +1632,17 @@ class DashboardWindow(QMainWindow):
         hero_layout.addLayout(hero_info, 1)
         kpi_row.addWidget(hero, 21)
 
-        self._card_day = _PeriodStatCard("ÚLTIMO DÍA", "24h", central)
-        self._card_week = _PeriodStatCard("ÚLTIMA SEMANA", "7 días", central)
-        self._card_month = _PeriodStatCard("ÚLTIMO MES", "30 días", central)
+        self._card_day = _PeriodStatCard("ÚLTIMO DÍA", "24h", overview_page)
+        self._card_week = _PeriodStatCard("ÚLTIMA SEMANA", "7 días", overview_page)
+        self._card_month = _PeriodStatCard("ÚLTIMO MES", "30 días", overview_page)
         kpi_row.addWidget(self._card_day, 9)
         kpi_row.addWidget(self._card_week, 9)
         kpi_row.addWidget(self._card_month, 9)
 
-        root.addLayout(kpi_row)
+        ov_root.addLayout(kpi_row)
 
         # ---- Row 2: Historical MMR Chart by Rank ----
-        chart_card = QFrame(central)
+        chart_card = QFrame(overview_page)
         chart_card.setObjectName("dashCard")
         chart_vbox = QVBoxLayout(chart_card)
         chart_vbox.setContentsMargins(16, 14, 16, 12)
@@ -1042,17 +1677,17 @@ class DashboardWindow(QMainWindow):
         self._chart = MmrHistoryChartWidget(chart_card)
         chart_vbox.addWidget(self._chart, 1)
 
-        root.addWidget(chart_card, 11)
+        ov_root.addWidget(chart_card, 11)
 
         # ---- Row 3: Calendar (left) + Match History Table (right) ----
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(12)
 
-        self._calendar = ActivityCalendarWidget(central)
+        self._calendar = ActivityCalendarWidget(overview_page)
         self._calendar.day_selected.connect(self._on_calendar_day_selected)
         bottom_row.addWidget(self._calendar, 0)
 
-        matches_card = QFrame(central)
+        matches_card = QFrame(overview_page)
         matches_card.setObjectName("dashCard")
         matches_card.setMinimumHeight(324)
         matches_vbox = QVBoxLayout(matches_card)
@@ -1109,20 +1744,112 @@ class DashboardWindow(QMainWindow):
         matches_vbox.addWidget(self._empty_matches_lbl)
 
         bottom_row.addWidget(matches_card, 1)
-        root.addLayout(bottom_row, 10)
+        ov_root.addLayout(bottom_row, 10)
+
+        self._pages.addWidget(overview_page)
+
+        # Page 1: Rivales y Compañeros (H2H analytics)
+        self._players_page = PlayersH2HWidget(self._db, self._pages)
+        self._pages.addWidget(self._players_page)
+        self._pages.setCurrentIndex(0)
 
     def _apply_styles(self) -> None:
         self.setStyleSheet(
             f"""
-            QWidget#dashRoot {{
+            QWidget#dashRoot, QWidget#dashContent {{
                 background-color: {BG_WINDOW};
                 color: {TEXT_PRIMARY};
                 font-family: "Segoe UI";
+            }}
+            QFrame#dashSidebar {{
+                background-color: #0E131B;
+                border-right: 1px solid {BORDER_SUBTLE};
+            }}
+            QPushButton#menuToggleBtn {{
+                background-color: {BG_CARD};
+                color: {TEXT_SECONDARY};
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 8px;
+                font-size: 12pt;
+                font-weight: 600;
+            }}
+            QPushButton#menuToggleBtn:hover {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border-color: {BORDER_STRONG};
+            }}
+            QPushButton#menuToggleBtn:checked {{
+                background-color: {BG_ELEVATED};
+                color: {ACCENT_BLUE};
+                border-color: rgba(96, 165, 250, 0.45);
+            }}
+            QPushButton#sideCloseBtn {{
+                background-color: transparent;
+                color: {TEXT_MUTED};
+                border: none;
+                border-radius: 5px;
+                font-size: 9pt;
+                font-weight: 700;
+            }}
+            QPushButton#sideCloseBtn:hover {{
+                background-color: rgba(255, 255, 255, 0.06);
+                color: {TEXT_PRIMARY};
+            }}
+            QPushButton#sideNavBtn {{
+                background-color: transparent;
+                color: {TEXT_SECONDARY};
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 9px 12px;
+                font-size: 9.2pt;
+                font-weight: 600;
+                text-align: left;
+            }}
+            QPushButton#sideNavBtn:hover {{
+                background-color: rgba(255, 255, 255, 0.04);
+                color: {TEXT_PRIMARY};
+            }}
+            QPushButton#sideNavBtn:checked {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid rgba(96, 165, 250, 0.40);
             }}
             QFrame#dashCard {{
                 background-color: {BG_CARD};
                 border: 1px solid {BORDER_SUBTLE};
                 border-radius: 12px;
+            }}
+            QFrame#dashSubCard {{
+                background-color: {BG_ELEVATED};
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 9px;
+            }}
+            QLineEdit#searchInput {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_SUBTLE};
+                border-radius: 7px;
+                padding: 5px 10px;
+                font-size: 8.8pt;
+            }}
+            QLineEdit#searchInput:focus {{
+                border-color: rgba(96, 165, 250, 0.50);
+            }}
+            QLabel#h2hKpiValue {{
+                font-size: 13pt;
+                font-weight: 700;
+                color: {TEXT_PRIMARY};
+            }}
+            QLabel#h2hDetailName {{
+                font-size: 13pt;
+                font-weight: 700;
+                color: {TEXT_PRIMARY};
+            }}
+            QLabel#h2hDetailRecord {{
+                font-family: "Cascadia Mono";
+                font-size: 11.5pt;
+                font-weight: 700;
+                color: {TEXT_PRIMARY};
             }}
             QFrame#segmentedBar {{
                 background-color: {BG_CARD};
@@ -1296,18 +2023,24 @@ class DashboardWindow(QMainWindow):
                 background-color: rgba(96, 165, 250, 0.18);
                 color: {TEXT_PRIMARY};
             }}
-            QTableWidget#matchesTable {{
+            QTableWidget#matchesTable, QTableWidget#playersTable {{
                 background-color: {BG_CARD};
                 alternate-background-color: {BG_CARD};
+                selection-background-color: rgba(96, 165, 250, 0.14);
+                selection-color: {TEXT_PRIMARY};
                 border: none;
                 color: {TEXT_PRIMARY};
                 font-size: 8.8pt;
                 outline: none;
             }}
-            QTableWidget#matchesTable::item {{
+            QTableWidget#matchesTable::item, QTableWidget#playersTable::item {{
                 background-color: transparent;
                 border-bottom: 1px solid rgba(255, 255, 255, 0.045);
-                padding: 4px 6px;
+                padding: 4px 5px;
+            }}
+            QTableWidget#playersTable::item:selected {{
+                background-color: rgba(96, 165, 250, 0.16);
+                color: {TEXT_PRIMARY};
             }}
             QHeaderView {{
                 background-color: {BG_CARD};
@@ -1363,6 +2096,24 @@ class DashboardWindow(QMainWindow):
             """
         )
 
+    def toggle_sidebar(self) -> None:
+        self.set_sidebar_open(not self._sidebar_open)
+
+    def set_sidebar_open(self, opened: bool) -> None:
+        self._sidebar_open = bool(opened)
+        self._sidebar.setVisible(self._sidebar_open)
+        self._menu_btn.setChecked(self._sidebar_open)
+
+    def select_page(self, page_index: int) -> None:
+        if page_index not in self._nav_buttons:
+            return
+        self._active_page = page_index
+        self._pages.setCurrentIndex(page_index)
+        self._pl_bar.setVisible(page_index == 0)
+        self._sync_tab_checks()
+        if page_index == 1:
+            self._players_page.refresh_data()
+
     def set_player_name(self, name: str) -> None:
         cleaned = name.strip()
         if cleaned == self._player_name:
@@ -1398,12 +2149,15 @@ class DashboardWindow(QMainWindow):
             jump_to_latest=jump_calendar,
         )
         self._render_matches_table()
+        self._players_page.refresh_data()
 
     def _sync_tab_checks(self) -> None:
         for pid, btn in self._playlist_buttons.items():
             btn.setChecked(pid == self._playlist_id)
         for days_val, btn in self._range_buttons.items():
             btn.setChecked(days_val == self._range_days)
+        for p_idx, btn in self._nav_buttons.items():
+            btn.setChecked(p_idx == self._active_page)
 
     def _render_playlist_badges(self) -> None:
         assert self._dataset is not None

@@ -1,0 +1,367 @@
+"""Tests for players & encounters H2H DB, StatsAPI roster/kickoff, LobbyHistoryWindow, and Dashboard H2H tab."""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from src.collectors.stats_api_client import StatsApiSessionTracker
+from src.config import AppConfig, load_config, save_config
+from src.database import TrackerDatabase
+from src.models import LobbyPlayerInfo, MatchEndedEvent, PlayerRoleStats
+from src.session_manager import SessionManager
+from src.ui.dashboard_window import DashboardWindow
+from src.ui.lobby_history_window import LobbyHistoryWindow
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    assert isinstance(app, QApplication)
+    return app
+
+
+def _utc(minutes_ago: int = 0) -> datetime:
+    return datetime(2026, 12, 18, 20, 0, tzinfo=timezone.utc) - timedelta(minutes=minutes_ago)
+
+
+# ---- 1. SQLite Players + Encounters Schema & H2H Queries ----
+def test_db_players_encounters_nickname_updates_and_role_h2h(tmp_path: Path) -> None:
+    db = TrackerDatabase(tmp_path / "tracker.db")
+    try:
+        mate = LobbyPlayerInfo("Steam|76561198000000001|0", "OldMateNick", "teammate", "Steam")
+        rival = LobbyPlayerInfo("Epic|abc123def456", "RivalOne", "opponent", "Epic")
+
+        saved1 = db.record_match_encounters(
+            match_id=None,
+            match_guid="GUID-1",
+            playlist_id=11,
+            result="W",
+            score_for=3,
+            score_against=1,
+            players=(mate, rival),
+            played_at=_utc(60),
+        )
+        assert saved1 == 2
+
+        # Duplicate match_guid + player_id is safely ignored (idempotent)
+        dup = db.record_match_encounters(
+            match_id=None,
+            match_guid="GUID-1",
+            playlist_id=11,
+            result="W",
+            score_for=3,
+            score_against=1,
+            players=(mate, rival),
+            played_at=_utc(60),
+        )
+        assert dup == 0
+
+        # Next match: same Steam ID renamed to NewMateNick and now on opponent team!
+        mate_renamed_opp = LobbyPlayerInfo(
+            "Steam|76561198000000001|0", "NewMateNick", "opponent", "Steam"
+        )
+        rival_again = LobbyPlayerInfo("Epic|abc123def456", "RivalOne", "opponent", "Epic")
+        saved2 = db.record_match_encounters(
+            match_id=None,
+            match_guid="GUID-2",
+            playlist_id=11,
+            result="L",
+            score_for=1,
+            score_against=2,
+            players=(mate_renamed_opp, rival_again),
+            played_at=_utc(30),
+        )
+        assert saved2 == 2
+
+        # Role-specific stats ONLY count the requested role
+        as_mate = db.get_player_role_stats("Steam|76561198000000001|0", "teammate")
+        assert as_mate.nickname == "NewMateNick"
+        assert as_mate.previous_nicknames == ("OldMateNick",)
+        assert as_mate.encounters == 1
+        assert as_mate.wins == 1
+        assert as_mate.losses == 0
+        assert as_mate.last_score_for == 3
+        assert as_mate.last_score_against == 1
+
+        as_opp = db.get_player_role_stats("Steam|76561198000000001|0", "opponent")
+        assert as_opp.encounters == 1
+        assert as_opp.wins == 0
+        assert as_opp.losses == 1
+        assert as_opp.last_result == "L"
+
+        # RivalOne has 2 opponent encounters (1W-1L) and 0 teammate encounters
+        rival_stats = db.get_player_role_stats("Epic|abc123def456", "opponent")
+        assert rival_stats.encounters == 2
+        assert rival_stats.wins == 1
+        assert rival_stats.losses == 1
+        assert rival_stats.win_rate == pytest.approx(50.0)
+
+        # Summary ordering & filtering
+        all_rows = db.get_all_players_h2h_summary()
+        assert len(all_rows) == 2
+        by_id = {r.player_id: r for r in all_rows}
+        assert by_id["Steam|76561198000000001|0"].total_encounters == 2
+        assert by_id["Steam|76561198000000001|0"].opp_losses == 1
+        assert by_id["Steam|76561198000000001|0"].mate_wins == 1
+
+        # Search matches previous nickname too!
+        found_old = db.get_all_players_h2h_summary(search="oldmatenick")
+        assert len(found_old) == 1
+        assert found_old[0].last_nickname == "NewMateNick"
+
+        # Relation filter
+        only_mates = db.get_all_players_h2h_summary(relation="teammate")
+        assert [r.player_id for r in only_mates] == ["Steam|76561198000000001|0"]
+
+        # Chronological encounters list
+        encs = db.get_player_encounters("Epic|abc123def456")
+        assert len(encs) == 2
+        assert encs[0].match_guid == "GUID-2"
+        assert encs[0].result == "L"
+        assert encs[1].match_guid == "GUID-1"
+        assert encs[1].result == "W"
+    finally:
+        db.close()
+
+
+# ---- 2. SessionManager persists lobby_players on MatchEnded ----
+def test_session_manager_persists_lobby_encounters(tmp_path: Path) -> None:
+    db = TrackerDatabase(tmp_path / "tracker.db")
+    try:
+        t0 = _utc(10)
+        mgr = SessionManager(db, clock=lambda: t0, start_new_on_init=True)
+        players = (
+            LobbyPlayerInfo("Epic|ally1", "MiCompa", "teammate", "Epic"),
+            LobbyPlayerInfo("Steam|76561198111111111|0", "RivalA", "opponent", "Steam"),
+            LobbyPlayerInfo("PS4|998877", "RivalB", "opponent", "PSN"),
+        )
+        mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result="W",
+                score_for=4,
+                score_against=2,
+                match_guid="M-100",
+                timestamp=t0,
+                lobby_players=players,
+            )
+        )
+        summaries = db.get_all_players_h2h_summary(playlist_id=11)
+        assert len(summaries) == 3
+        ally = db.get_player_role_stats("Epic|ally1", "teammate")
+        assert ally.encounters == 1 and ally.wins == 1
+        opp = db.get_player_role_stats("PS4|998877", "opponent")
+        assert opp.encounters == 1 and opp.wins == 1
+    finally:
+        db.close()
+
+
+# ---- 3. StatsApiSessionTracker extracts roster, tracks rage-quitters & emits kickoff ----
+def test_stats_api_extracts_lobby_roster_rage_quitter_and_kickoff() -> None:
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalas")
+
+    # MatchCreated
+    tracker.process_message({"Event": "MatchCreated", "Data": {"MatchGuid": "G-900"}})
+
+    # Pre-kickoff UpdateState (TimeSeconds == 300): full 2v2 roster
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-900",
+                "PlaylistId": 11,
+                "TimeSeconds": 300,
+                "Teams": [{"Score": 0}, {"Score": 0}],
+                "Players": [
+                    {"Name": "AlexBalas", "TeamNum": 0, "PrimaryId": "Steam|76561199047811285|0"},
+                    {"Name": "MateQuitter", "TeamNum": 0, "PrimaryId": "Epic|mate999"},
+                    {"Name": "OppAlpha", "TeamNum": 1, "PrimaryId": "Steam|76561198000000002|0"},
+                    {"Name": "OppBeta", "TeamNum": 1, "PrimaryId": "XBL|554433"},
+                ],
+            },
+        }
+    )
+
+    roster = tracker.pop_pending_lobby_roster()
+    assert roster is not None
+    assert roster.match_guid == "G-900"
+    assert roster.playlist_id == 11
+    assert len(roster.teammates) == 1
+    assert len(roster.opponents) == 2
+    assert roster.teammates[0].player_id == "Epic|mate999"
+    assert roster.teammates[0].relation == "teammate"
+    opp_by_id = {p.player_id: p for p in roster.opponents}
+    assert opp_by_id["Steam|76561198000000002|0"].relation == "opponent"
+    assert opp_by_id["XBL|554433"].platform == "XBL"
+    assert tracker.pop_pending_kickoff_guid() is None
+
+    # Countdown finishes -> TimeSeconds drops to 299 -> kickoff signal fires once!
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-900",
+                "PlaylistId": 11,
+                "TimeSeconds": 299,
+                "Teams": [{"Score": 1}, {"Score": 3}],
+                # MateQuitter already disconnected from Players list!
+                "Players": [
+                    {"Name": "AlexBalas", "TeamNum": 0, "PrimaryId": "Steam|76561199047811285|0"},
+                    {"Name": "OppAlpha", "TeamNum": 1, "PrimaryId": "Steam|76561198000000002|0"},
+                    {"Name": "OppBeta", "TeamNum": 1, "PrimaryId": "XBL|554433"},
+                ],
+            },
+        }
+    )
+    assert tracker.pop_pending_kickoff_guid() == "G-900"
+    assert tracker.pop_pending_kickoff_guid() is None
+
+    # Match ends -> MateQuitter MUST still be included in lobby_players!
+    ended = tracker.process_message(
+        {
+            "Event": "MatchEnded",
+            "Data": {"MatchGuid": "G-900", "WinnerTeamNum": 1},
+        }
+    )
+    assert isinstance(ended, MatchEndedEvent)
+    saved_ids = {p.player_id for p in ended.lobby_players}
+    assert saved_ids == {"Epic|mate999", "Steam|76561198000000002|0", "XBL|554433"}
+
+
+# ---- 4. LobbyHistoryWindow team split, only_if_known filter & fade-out ----
+def test_lobby_overlay_teams_only_if_known_and_fade(qapp: QApplication) -> None:
+    win = LobbyHistoryWindow(locked=True, user_visible=True, only_if_known=True)
+    win.set_game_active(True)
+    try:
+        unknown_opp = PlayerRoleStats("Epic|u1", "Desconocido", "opponent", 0, 0, 0)
+        # With only_if_known=True and 0 known players -> stays hidden
+        win.show_lobby(
+            match_guid="G1",
+            playlist_label="1v1",
+            teammates=[],
+            opponents=[unknown_opp],
+        )
+        assert not win.isVisible()
+        assert not win._ally_section.isVisible()  # 1v1 hides TU EQUIPO
+
+        # Now include a known opponent -> shows up!
+        known_opp = PlayerRoleStats(
+            "Steam|76561198000000005|0",
+            "ViejoRival",
+            "opponent",
+            encounters=5,
+            wins=3,
+            losses=2,
+            last_result="W",
+            last_score_for=4,
+            last_score_against=2,
+        )
+        win.show_lobby(
+            match_guid="G2",
+            playlist_label="2v2",
+            teammates=[PlayerRoleStats("Epic|a1", "MiCompa", "teammate", 0, 0, 0)],
+            opponents=[known_opp, unknown_opp],
+        )
+        assert win.isVisible()
+        assert win._ally_section.isVisible()
+        assert win._opp_section.isVisible()
+
+        # Kickoff starts -> triggers fade-out animation and hides on finish
+        win.fade_out_and_hide("G2")
+        assert win._fading_out is True
+        # Fast-forward animation end handler
+        win._fade_anim.stop()
+        win._on_fade_finished()
+        assert not win.isVisible()
+    finally:
+        win.close()
+
+
+# ---- 5. Dashboard collapsible sidebar & Rivales y Compañeros tab ----
+def test_dashboard_sidebar_and_players_h2h_tab(qapp: QApplication, tmp_path: Path) -> None:
+    db = TrackerDatabase(tmp_path / "tracker.db")
+    try:
+        db.record_match_encounters(
+            match_id=None,
+            match_guid="M1",
+            playlist_id=11,
+            result="W",
+            score_for=3,
+            score_against=1,
+            players=(
+                LobbyPlayerInfo("Steam|76561198000000010|0", "TopRival", "opponent", "Steam"),
+                LobbyPlayerInfo("Epic|ally10", "BuenCompa", "teammate", "Epic"),
+            ),
+            played_at=_utc(20),
+        )
+        db.record_match_encounters(
+            match_id=None,
+            match_guid="M2",
+            playlist_id=11,
+            result="L",
+            score_for=1,
+            score_against=4,
+            players=(
+                LobbyPlayerInfo("Steam|76561198000000010|0", "TopRival", "opponent", "Steam"),
+            ),
+            played_at=_utc(5),
+        )
+
+        dash = DashboardWindow(db, initial_playlist_id=11, player_name="AlexBalas")
+        try:
+            dash.show()
+            assert not dash._sidebar.isVisible()
+            dash.toggle_sidebar()
+            assert dash._sidebar.isVisible()
+
+            dash.select_page(1)
+            assert dash._pages.currentIndex() == 1
+            assert not dash._pl_bar.isVisible()
+            assert dash._players_page._players_table.rowCount() == 2
+            # Most frequent player (TopRival, 2x) is first and auto-selected
+            assert dash._players_page._players_table.item(0, 0).text() == "TopRival"
+            assert dash._players_page._det_name_lbl.text() == "TopRival"
+            assert dash._players_page._enc_table.rowCount() == 2
+
+            # Filter to teammates only
+            dash._players_page.set_relation_filter("teammate")
+            assert dash._players_page._players_table.rowCount() == 1
+            assert dash._players_page._players_table.item(0, 0).text() == "BuenCompa"
+
+            # Return to overview
+            dash.select_page(0)
+            assert dash._pages.currentIndex() == 0
+            assert dash._pl_bar.isVisible()
+        finally:
+            dash.close()
+    finally:
+        db.close()
+
+
+# ---- 6. Config persistence for new lobby overlay fields ----
+def test_config_persists_lobby_overlay_options(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(
+        lobby_overlay_x=40,
+        lobby_overlay_y=180,
+        lobby_overlay_scale=1.15,
+        overlay_lobby_visible=False,
+        lobby_only_if_known=True,
+    )
+    save_config(cfg, cfg_path)
+    loaded = load_config(cfg_path)
+    assert loaded.lobby_overlay_x == 40
+    assert loaded.lobby_overlay_y == 180
+    assert loaded.lobby_overlay_scale == pytest.approx(1.15)
+    assert loaded.overlay_lobby_visible is False
+    assert loaded.lobby_only_if_known is True
