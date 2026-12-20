@@ -239,3 +239,96 @@ def test_default_bridge_api_key_and_debug_footer_never_widens_overlay() -> None:
     )
     assert overlay.width() == compact_width
     overlay.close()
+
+
+def test_pending_match_retries_bridge_every_2_minutes_unless_intermediate_request(
+    tmp_path: Path,
+) -> None:
+    """Pending matches trigger a bridge retry every 2 minutes, defer if an intermediate
+    request happened recently, and stop automatically once reconciled."""
+    import time as _time
+
+    from PySide6.QtWidgets import QApplication
+
+    from src.collectors.mmr_bridge_client import BridgeLookupResult, BridgePlaylistMMR
+    from src.config import AppConfig
+    from src.database import TrackerDatabase
+    from src.main import TrackerController
+    from src.models import MatchEndedEvent, SkillUpdateEvent
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(
+        local_player_name="AlexBalastegui",
+        local_player_platform="steam",
+        local_player_id="76561199047811285",
+        mmr_bridge_enabled=True,
+    )
+    db = TrackerDatabase(tmp_path / "pending_retry.db")
+    ctrl = TrackerController(
+        app,
+        cfg,
+        config_path=tmp_path / "config.json",
+        db=db,
+        simulate=False,
+        always_show=False,
+    )
+    try:
+        ctrl._game_active = True
+        calls: list[str] = []
+
+        def _fake_fetch_async(**kwargs: object) -> bool:
+            calls.append(str(kwargs.get("reason", "")))
+            return True
+
+        ctrl._mmr_bridge.fetch_async = _fake_fetch_async  # type: ignore[method-assign]
+
+        # Seed MMR & create a pending loss -> 2-minute retry timer must arm automatically
+        ctrl._session.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1388))
+        snap = ctrl._session.handle_match_ended(
+            MatchEndedEvent(playlist_id=11, result="L", score_for=3, score_against=4)
+        )
+        ctrl._on_snapshot_updated(snap)
+        assert ctrl._bridge_pending_retry_timer is not None
+        assert ctrl._bridge_pending_retry_timer.interval() == 120_000
+
+        # Simulate an intermediate bridge request 30s ago -> timeout must defer, NOT send early
+        ctrl._last_bridge_request_monotonic = _time.monotonic() - 30.0
+        ctrl._on_bridge_pending_retry_timeout()
+        assert calls == []
+        assert ctrl._bridge_pending_retry_timer is not None
+
+        # Simulate >2 minutes elapsed with no intermediate requests -> fires pending_retry:11 & re-arms
+        ctrl._last_bridge_request_monotonic = _time.monotonic() - 125.0
+        ctrl._on_bridge_pending_retry_timeout()
+        assert calls == ["pending_retry:11"]
+        assert ctrl._bridge_pending_retry_timer is not None
+
+        # Bridge returns updated MMR 1378 -> match reconciles and 2-minute timer stops
+        ctrl._on_bridge_mmr_fetched(
+            BridgeLookupResult(
+                platform="steam",
+                player_id="76561199047811285",
+                cached=False,
+                fetched_at_utc="2026-12-20T00:16:00Z",
+                reason="pending_retry:11",
+                playlists={
+                    11: BridgePlaylistMMR(
+                        playlist_id=11,
+                        playlist_name="Ranked Doubles (2v2)",
+                        skill_rating=1378,
+                        raw_mmr=63.9,
+                        mu=63.9,
+                        sigma=2.5,
+                        tier=18,
+                        division=2,
+                    )
+                },
+            )
+        )
+        ctrl._on_snapshot_updated(ctrl._session.get_snapshot())
+        assert ctrl._session.get_snapshot().playlists[11].pending_matches == 0
+        assert ctrl._session.get_snapshot().playlists[11].current_mmr == 1378
+        assert ctrl._bridge_pending_retry_timer is None
+    finally:
+        ctrl.shutdown()
+        db.close()

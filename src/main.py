@@ -77,6 +77,7 @@ class TrackerController(QObject):
     """Coordinates ultra-low-resource sleep mode, RL detection, hotkeys, workers, and UI."""
 
     _update_check_finished = Signal(object, str, bool)  # (UpdateCheckResult | None, error_msg, silent)
+    PENDING_RETRY_INTERVAL_MS = 120_000  # 2 minutes between retries while a match stays pending
 
     def __init__(
         self,
@@ -178,8 +179,10 @@ class TrackerController(QObject):
         self._mmr_bridge.fetch_failed.connect(self._on_bridge_fetch_failed)
         self._bridge_startup_timer: QTimer | None = None
         self._bridge_post_match_timer: QTimer | None = None
+        self._bridge_pending_retry_timer: QTimer | None = None
         self._bridge_post_match_id: int | None = None
         self._bridge_post_match_playlist_id: int | None = None
+        self._last_bridge_request_monotonic: float = 0.0
         self._startup_bridge_fetched: bool = False
         self._debug_issues: dict[str, str] = {}
 
@@ -584,6 +587,14 @@ class TrackerController(QObject):
             return False
         return latest.is_pending or latest.mmr_delta is None
 
+    @staticmethod
+    def _pending_playlist_id(snapshot: SessionSnapshot) -> int | None:
+        """Return the playlist_id of the most recent pending match, if any."""
+        for match in reversed(snapshot.matches):
+            if match.is_pending:
+                return match.playlist_id
+        return None
+
     def _bridge_credentials(self) -> tuple[str, str, str, str] | None:
         if not self._config.mmr_bridge_enabled:
             return None
@@ -609,9 +620,77 @@ class TrackerController(QObject):
         self._bridge_post_match_id = None
         self._bridge_post_match_playlist_id = None
 
+    def _cancel_bridge_pending_retry_timer(self) -> None:
+        if self._bridge_pending_retry_timer is not None:
+            self._bridge_pending_retry_timer.stop()
+            self._bridge_pending_retry_timer.deleteLater()
+            self._bridge_pending_retry_timer = None
+
     def _cancel_bridge_timers(self) -> None:
         self._cancel_bridge_startup_timer()
         self._cancel_bridge_post_match_timer()
+        self._cancel_bridge_pending_retry_timer()
+
+    def _reset_bridge_pending_retry_timer(
+        self,
+        snapshot: SessionSnapshot | None = None,
+        *,
+        delay_ms: int | None = None,
+    ) -> None:
+        """Arm (or reset) the 2-minute pending-match retry timer.
+
+        Resets whenever any intermediate bridge request is sent so we never overlap
+        with normal post-match lookups, and stops immediately once reconciled.
+        """
+        self._cancel_bridge_pending_retry_timer()
+        if not self._game_active or self._simulate or self._bridge_credentials() is None:
+            return
+        snap = snapshot if snapshot is not None else self._session.get_snapshot()
+        if self._pending_playlist_id(snap) is None:
+            return
+        wait_ms = self.PENDING_RETRY_INTERVAL_MS if delay_ms is None else max(1000, int(delay_ms))
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._on_bridge_pending_retry_timeout)
+        self._bridge_pending_retry_timer = timer
+        timer.start(wait_ms)
+
+    def _on_bridge_pending_retry_timeout(self) -> None:
+        self._cancel_bridge_pending_retry_timer()
+        if not self._game_active or self._simulate:
+            return
+        snap = self._session.get_snapshot()
+        pending_pid = self._pending_playlist_id(snap)
+        if pending_pid is None:
+            return
+        creds = self._bridge_credentials()
+        if creds is None:
+            return
+
+        interval_sec = self.PENDING_RETRY_INTERVAL_MS / 1000.0
+        elapsed = time.monotonic() - self._last_bridge_request_monotonic
+        if self._last_bridge_request_monotonic > 0.0 and elapsed < interval_sec - 1.0:
+            remaining_ms = max(1000, int((interval_sec - elapsed) * 1000))
+            self._reset_bridge_pending_retry_timer(snap, delay_ms=remaining_ms)
+            return
+
+        base_url, api_key, platform, player_id = creds
+        get_logger().info(
+            "[MMRBridge] Partido pendiente >2 min (pl=%d) -> reintentando consulta de MMR.",
+            pending_pid,
+        )
+        self._last_bridge_request_monotonic = time.monotonic()
+        self._mmr_bridge.fetch_async(
+            base_url=base_url,
+            api_key=api_key,
+            platform=platform,
+            player_id=player_id,
+            username=self._config.local_player_name,
+            reason=f"pending_retry:{pending_pid}",
+        )
+        # Re-arm for another 2 minutes; if the response reconciles the match,
+        # `_on_snapshot_updated` will cancel this timer automatically.
+        self._reset_bridge_pending_retry_timer(snap)
 
     def _schedule_bridge_startup_fetch(self, *, delay_ms: int = 1500) -> None:
         if self._startup_bridge_fetched or self._bridge_credentials() is None:
@@ -663,6 +742,8 @@ class TrackerController(QObject):
             reason="startup",
         ):
             self._startup_bridge_fetched = True
+            self._last_bridge_request_monotonic = time.monotonic()
+            self._reset_bridge_pending_retry_timer()
 
     def _schedule_bridge_post_match_fallback(
         self,
@@ -726,6 +807,7 @@ class TrackerController(QObject):
             if creds is None:
                 return
             base_url, api_key, platform, player_id = creds
+            self._last_bridge_request_monotonic = time.monotonic()
             self._mmr_bridge.fetch_async(
                 base_url=base_url,
                 api_key=api_key,
@@ -734,6 +816,7 @@ class TrackerController(QObject):
                 username=self._config.local_player_name,
                 reason=f"post_match:{pid}",
             )
+            self._reset_bridge_pending_retry_timer(snap)
 
         timer.timeout.connect(_fire)
         self._bridge_post_match_timer = timer
@@ -786,7 +869,7 @@ class TrackerController(QObject):
                 )
             return
 
-        if result.reason.startswith("post_match:"):
+        if result.reason.startswith(("post_match:", "pending_retry:")):
             try:
                 target_pid = int(result.reason.split(":", 1)[1])
             except ValueError:
@@ -795,7 +878,10 @@ class TrackerController(QObject):
             if entry is None:
                 return
             snap = self._session.get_snapshot()
-            if not self._match_needs_mmr_fallback(snap, target_pid):
+            has_pending_for_pid = any(
+                m.playlist_id == target_pid and m.is_pending for m in snap.matches
+            )
+            if not has_pending_for_pid and not self._match_needs_mmr_fallback(snap, target_pid):
                 return
             print(
                 f"[MMRBridge] MMR post-partido confirmado (PL {target_pid}): "
@@ -928,6 +1014,10 @@ class TrackerController(QObject):
         if self._dashboard is not None and self._dashboard.isVisible():
             self._dashboard.refresh_data()
         self._sync_tray(snapshot)
+        if self._pending_playlist_id(snapshot) is None:
+            self._cancel_bridge_pending_retry_timer()
+        elif self._bridge_pending_retry_timer is None:
+            self._reset_bridge_pending_retry_timer(snapshot)
 
     def open_dashboard(self) -> None:
         """Open (or focus) the minimalist dark desktop analytics window."""

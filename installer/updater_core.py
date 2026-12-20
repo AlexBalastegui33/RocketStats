@@ -104,6 +104,31 @@ def default_portable_install_dir() -> Path:
     return base / "Documents" / "RocketStats"
 
 
+def resolve_install_dir(selected: Path | str) -> Path:
+    """Ensure RocketStats installs inside a dedicated `RocketStats` subfolder.
+
+    - If `selected` is already named `RocketStats` (case-insensitive), use it directly
+      (never create a redundant `RocketStats/RocketStats`).
+    - If `selected` already contains an existing `RocketStats.exe` or `version.json`,
+      keep it as-is so custom-named existing installations update in place.
+    - Otherwise append `RocketStats` so files are never dumped into a parent folder's root.
+    """
+    raw = str(selected).strip().rstrip("\\/")
+    if not raw:
+        return default_portable_install_dir()
+    # Handle drive roots like "C:" -> "C:\\"
+    if len(raw) == 2 and raw[1] == ":":
+        path = Path(raw + os.sep)
+    else:
+        path = Path(raw)
+
+    if path.name.lower() == "rocketstats":
+        return path
+    if (path / "RocketStats.exe").is_file() or (path / VERSION_FILE_NAME).is_file():
+        return path
+    return path / "RocketStats"
+
+
 def is_protected_user_path(rel_path: Path) -> bool:
     """Return True if `rel_path` belongs to user data or is unsafe (path traversal)."""
     if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:

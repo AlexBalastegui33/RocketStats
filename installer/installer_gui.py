@@ -24,6 +24,7 @@ from installer.updater_core import (
     download_release_asset,
     fetch_latest_release,
     read_installed_info,
+    resolve_install_dir,
     stop_running_rocketstats,
 )
 
@@ -60,11 +61,6 @@ class RocketStatsInstallerApp:
         auto_update: bool = False,
     ) -> None:
         self.root = root
-        self.root.title("RocketStats — Instalador / Actualizador Portátil")
-        self.root.geometry("540x430")
-        self.root.resizable(False, False)
-        self.root.configure(bg=BG_ROOT)
-
         self._release: ReleaseInfo | None = None
         self._busy = False
         self._cancel_event = threading.Event()
@@ -72,20 +68,125 @@ class RocketStatsInstallerApp:
         self._auto_update = bool(auto_update)
         self._auto_update_triggered = False
 
+        if self._auto_update:
+            self.root.title("RocketStats — Actualizando...")
+        else:
+            self.root.title("RocketStats — Instalador / Actualizador Portátil")
+        self.root.resizable(False, False)
+        self.root.configure(bg=BG_ROOT)
+
         default_dir = (
             initial_install_dir.strip()
             if initial_install_dir and initial_install_dir.strip()
             else str(default_portable_install_dir())
         )
+        if not self._auto_update:
+            default_dir = str(resolve_install_dir(default_dir))
         self._install_dir_var = tk.StringVar(value=default_dir)
         self._token_var = tk.StringVar(value="")
         self._launch_after_var = tk.BooleanVar(value=True)
         self._force_full_var = tk.BooleanVar(value=False)
 
+        self._path_entry: tk.Entry | None = None
+        self._browse_btn: tk.Button | None = None
+        self._local_status_lbl: tk.Label | None = None
+        self._remote_status_lbl: tk.Label | None = None
+        self._refresh_btn: tk.Button | None = None
+        self._action_btn: tk.Button | None = None
+        self._cancel_btn: tk.Button | None = None
+
         self._setup_styles()
-        self._build_ui()
+        if self._auto_update:
+            self._build_auto_update_ui()
+        else:
+            self._build_ui()
         self._refresh_local_status()
+        self._fit_window_geometry()
         self._start_release_check()
+
+    def _fit_window_geometry(self) -> None:
+        """Size window dynamically from widget requirements so high-DPI never clips buttons."""
+        self.root.update_idletasks()
+        if self._auto_update:
+            w = max(480, self.root.winfo_reqwidth() + 12)
+            h = max(185, self.root.winfo_reqheight() + 12)
+        else:
+            w = max(580, self.root.winfo_reqwidth() + 16)
+            h = max(475, self.root.winfo_reqheight() + 16)
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _build_auto_update_ui(self) -> None:
+        """Compact progress-only updater window (skips folder selection & install options)."""
+        outer = tk.Frame(self.root, bg=BG_ROOT, padx=24, pady=20)
+        outer.pack(fill="both", expand=True)
+
+        tk.Label(
+            outer,
+            text="Actualizando RocketStats",
+            bg=BG_ROOT,
+            fg=TEXT_PRIMARY,
+            font=("Segoe UI", 14, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+
+        self._remote_status_lbl = tk.Label(
+            outer,
+            text=f"Carpeta: {self._install_dir_var.get()}",
+            bg=BG_ROOT,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=430,
+        )
+        self._remote_status_lbl.pack(fill="x", pady=(2, 14))
+
+        self._progress_lbl = tk.Label(
+            outer,
+            text="Buscando última versión en GitHub...",
+            bg=BG_ROOT,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self._progress_lbl.pack(fill="x", pady=(0, 6))
+
+        self._progress = ttk.Progressbar(
+            outer,
+            style="RS.Horizontal.TProgressbar",
+            orient="horizontal",
+            mode="determinate",
+            maximum=100,
+        )
+        self._progress.pack(fill="x")
+
+        btn_row = tk.Frame(outer, bg=BG_ROOT)
+        btn_row.pack(side="bottom", fill="x", pady=(16, 0))
+
+        self._cancel_btn = tk.Button(
+            btn_row,
+            text="Cancelar",
+            command=self._cancel_auto_update,
+            bg="#21262D",
+            fg=TEXT_PRIMARY,
+            activebackground="#30363D",
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            width=12,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self._cancel_btn.pack(side="right")
+
+    def _cancel_auto_update(self) -> None:
+        self._cancel_event.set()
+        self.root.destroy()
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -274,6 +375,45 @@ class RocketStatsInstallerApp:
             cursor="hand2",
         ).pack(side="left", padx=(6, 0))
 
+        # Action buttons packed at bottom first so high-DPI scaling NEVER squishes them.
+        btn_row = tk.Frame(outer, bg=BG_ROOT)
+        btn_row.pack(side="bottom", fill="x", pady=(16, 0))
+
+        self._refresh_btn = tk.Button(
+            btn_row,
+            text="Comprobar",
+            command=self._start_release_check,
+            bg="#21262D",
+            fg=TEXT_PRIMARY,
+            activebackground="#30363D",
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            width=14,
+            padx=14,
+            pady=8,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self._refresh_btn.pack(side="left")
+
+        self._action_btn = tk.Button(
+            btn_row,
+            text="Instalar / Actualizar",
+            command=self._start_install_or_update,
+            bg=GREEN,
+            fg="#052E16",
+            activebackground=GREEN_HOVER,
+            activeforeground="#052E16",
+            disabledforeground="#1E293B",
+            relief="flat",
+            width=22,
+            padx=18,
+            pady=8,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+        )
+        self._action_btn.pack(side="right")
+
         # Progress section
         self._progress_lbl = tk.Label(
             outer,
@@ -294,43 +434,6 @@ class RocketStatsInstallerApp:
         )
         self._progress.pack(fill="x")
 
-        # Action buttons
-        btn_row = tk.Frame(outer, bg=BG_ROOT)
-        btn_row.pack(fill="x", pady=(16, 0))
-
-        self._refresh_btn = tk.Button(
-            btn_row,
-            text="Comprobar",
-            command=self._start_release_check,
-            bg="#21262D",
-            fg=TEXT_PRIMARY,
-            activebackground="#30363D",
-            activeforeground=TEXT_PRIMARY,
-            relief="flat",
-            padx=12,
-            pady=7,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-        )
-        self._refresh_btn.pack(side="left")
-
-        self._action_btn = tk.Button(
-            btn_row,
-            text="Instalar / Actualizar",
-            command=self._start_install_or_update,
-            bg=GREEN,
-            fg="#052E16",
-            activebackground=GREEN_HOVER,
-            activeforeground="#052E16",
-            disabledforeground="#1E293B",
-            relief="flat",
-            padx=20,
-            pady=7,
-            font=("Segoe UI", 10, "bold"),
-            cursor="hand2",
-        )
-        self._action_btn.pack(side="right")
-
     def _toggle_token_row(self, label: tk.Label) -> None:
         self._show_token_row = not self._show_token_row
         if self._show_token_row:
@@ -339,24 +442,29 @@ class RocketStatsInstallerApp:
         else:
             label.configure(text="▸ ¿Repositorio privado? Introducir token de GitHub (opcional)")
             self._token_frame.pack_forget()
+        self._fit_window_geometry()
 
     def _choose_folder(self) -> None:
         if self._busy:
             return
         selected = filedialog.askdirectory(
-            title="Elige la carpeta portátil para RocketStats",
+            title="Elige la carpeta donde instalar RocketStats",
             initialdir=self._install_dir_var.get() or str(Path.home()),
         )
         if selected:
-            self._install_dir_var.set(selected)
+            resolved = resolve_install_dir(selected)
+            self._install_dir_var.set(str(resolved))
             self._refresh_local_status()
 
     def _refresh_local_status(self) -> None:
-        install_dir = Path(self._install_dir_var.get().strip())
+        if self._local_status_lbl is None or self._action_btn is None:
+            return
+        raw_dir = self._install_dir_var.get().strip()
+        install_dir = resolve_install_dir(raw_dir) if raw_dir else default_portable_install_dir()
         installed = read_installed_info(install_dir)
         if installed is None:
             self._local_status_lbl.configure(
-                text="Estado local: Carpeta limpia → Instalación nueva (100 % portátil).",
+                text=f"Estado local: Carpeta limpia → Instalación nueva en {install_dir.name}\\ (100 % portátil).",
                 fg=ACCENT,
             )
             self._action_btn.configure(text="Instalar ahora")
@@ -376,18 +484,28 @@ class RocketStatsInstallerApp:
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         state = "disabled" if busy else "normal"
-        self._action_btn.configure(state=state)
-        self._browse_btn.configure(state=state)
-        self._refresh_btn.configure(state=state)
-        self._path_entry.configure(state=state)
+        for widget in (
+            self._action_btn,
+            self._browse_btn,
+            self._refresh_btn,
+            self._path_entry,
+        ):
+            if widget is not None:
+                widget.configure(state=state)
 
     def _start_release_check(self) -> None:
         if self._busy:
             return
-        self._remote_status_lbl.configure(
-            text=f"Consultando última release en {DEFAULT_GITHUB_OWNER}/{DEFAULT_GITHUB_REPO}...",
-            fg=TEXT_SECONDARY,
-        )
+        if self._auto_update:
+            self._progress_lbl.configure(
+                text="Consultando última versión en GitHub...",
+                fg=TEXT_SECONDARY,
+            )
+        elif self._remote_status_lbl is not None:
+            self._remote_status_lbl.configure(
+                text=f"Consultando última release en {DEFAULT_GITHUB_OWNER}/{DEFAULT_GITHUB_REPO}...",
+                fg=TEXT_SECONDARY,
+            )
         token = self._token_var.get().strip() or None
 
         def _worker() -> None:
@@ -405,7 +523,8 @@ class RocketStatsInstallerApp:
 
     def _on_release_loaded(self, release: ReleaseInfo) -> None:
         self._release = release
-        install_dir = Path(self._install_dir_var.get().strip())
+        raw_dir = self._install_dir_var.get().strip()
+        install_dir = Path(raw_dir) if self._auto_update else resolve_install_dir(raw_dir)
         installed = read_installed_info(install_dir)
         try:
             plan = choose_update_plan(installed, release, force_full=self._force_full_var.get())
@@ -417,24 +536,36 @@ class RocketStatsInstallerApp:
         except UpdaterError:
             mode_desc = "sin paquete compatible"
 
-        if installed is not None and installed.version == release.tag_name:
-            self._remote_status_lbl.configure(
-                text=f"Última versión en GitHub: {release.tag_name} — ¡Ya estás al día!",
-                fg=GREEN,
-            )
-        else:
-            self._remote_status_lbl.configure(
-                text=f"Última versión en GitHub: {release.tag_name} • {mode_desc}",
+        if self._auto_update:
+            self._progress_lbl.configure(
+                text=f"Descargando {release.tag_name} ({mode_desc})...",
                 fg=TEXT_PRIMARY,
             )
+        elif self._remote_status_lbl is not None:
+            if installed is not None and installed.version == release.tag_name:
+                self._remote_status_lbl.configure(
+                    text=f"Última versión en GitHub: {release.tag_name} — ¡Ya estás al día!",
+                    fg=GREEN,
+                )
+            else:
+                self._remote_status_lbl.configure(
+                    text=f"Última versión en GitHub: {release.tag_name} • {mode_desc}",
+                    fg=TEXT_PRIMARY,
+                )
         self._refresh_local_status()
         if self._auto_update and not self._auto_update_triggered:
             self._auto_update_triggered = True
-            self.root.after(150, self._start_install_or_update)
+            self.root.after(120, self._start_install_or_update)
 
     def _on_release_error(self, message: str) -> None:
         self._release = None
-        self._remote_status_lbl.configure(text=message.splitlines()[0], fg=AMBER)
+        if self._auto_update:
+            self._progress_lbl.configure(text=message.splitlines()[0], fg=RED)
+            messagebox.showerror("Error actualizando RocketStats", message)
+            self.root.destroy()
+            return
+        if self._remote_status_lbl is not None:
+            self._remote_status_lbl.configure(text=message.splitlines()[0], fg=AMBER)
 
     def _start_install_or_update(self) -> None:
         if self._busy:
@@ -444,7 +575,12 @@ class RocketStatsInstallerApp:
             messagebox.showwarning("Carpeta requerida", "Elige una carpeta de destino válida.")
             return
 
-        install_dir = Path(raw_dir)
+        if self._auto_update:
+            install_dir = Path(raw_dir)
+        else:
+            install_dir = resolve_install_dir(raw_dir)
+            self._install_dir_var.set(str(install_dir))
+            self._refresh_local_status()
         token = self._token_var.get().strip() or None
         force_full = self._force_full_var.get()
 
@@ -574,6 +710,8 @@ class RocketStatsInstallerApp:
         self._progress.configure(value=0)
         self._progress_lbl.configure(text="Error durante la instalación/actualización.", fg=RED)
         messagebox.showerror("Error — RocketStats", message)
+        if self._auto_update:
+            self.root.destroy()
 
 
 def parse_installer_args(argv: list[str] | None = None) -> argparse.Namespace:

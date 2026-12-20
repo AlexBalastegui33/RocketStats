@@ -195,3 +195,28 @@ def test_installer_cli_args_support_auto_update_and_install_dir() -> None:
     auto_args = parse_installer_args(["--auto-update", "--install-dir", r"C:\Apps\RocketStats"])
     assert auto_args.auto_update is True
     assert auto_args.install_dir == r"C:\Apps\RocketStats"
+
+
+def test_resolve_install_dir_creates_rocketstats_subfolder_unless_already_named(
+    tmp_path: Path,
+) -> None:
+    from installer.updater_core import resolve_install_dir
+
+    # Generic parent folder -> appends RocketStats subfolder
+    parent = tmp_path / "Juegos"
+    parent.mkdir()
+    assert resolve_install_dir(parent) == parent / "RocketStats"
+
+    # Folder already named RocketStats (any case) -> stays in root (no RocketStats/RocketStats)
+    already_named = tmp_path / "RocketStats"
+    already_named.mkdir()
+    assert resolve_install_dir(already_named) == already_named
+
+    lower_named = tmp_path / "rocketstats"
+    assert resolve_install_dir(lower_named) == lower_named
+
+    # Custom folder that already contains RocketStats.exe -> updates in place
+    custom_existing = tmp_path / "MiOverlayRL"
+    custom_existing.mkdir()
+    (custom_existing / "RocketStats.exe").write_bytes(b"")
+    assert resolve_install_dir(custom_existing) == custom_existing

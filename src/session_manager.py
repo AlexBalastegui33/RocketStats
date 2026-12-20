@@ -84,6 +84,11 @@ class SessionManager:
         # playlist_id -> (mmr_before, mmr_after, event_timestamp)
         self._recent_pre_end_skill: dict[int, tuple[int, int, datetime]] = {}
 
+        # Tracks the most recent mathematically distributed mixed (W+L) batch per playlist
+        # so an exact observed_delta arriving seconds later can still refine it retroactively.
+        # playlist_id -> (baseline_mmr, [match_ids_in_batch])
+        self._last_distributed_batch: dict[int, tuple[int, list[int]]] = {}
+
         # Latest Rich Presence score fallback observed from Launch.log during a match.
         self._last_live_score: LiveScoreEvent | None = None
 
@@ -774,10 +779,80 @@ class SessionManager:
         new_mmr: int,
         observed_delta: int,
     ) -> bool:
-        """Split a previously combined 2-match batch (e.g. L+W -> None/-1) using exact scoreboard delta."""
+        """Refine a recently combined/distributed mixed batch using an exact scoreboard delta."""
         pl_matches = [m for m in self._matches if m.playlist_id == playlist_id]
         if len(pl_matches) < 2:
             return False
+
+        # Prefer tracked distributed batch (supports 2+ matches); fall back to legacy 2-match pair.
+        batch_info = self._last_distributed_batch.get(playlist_id)
+        if batch_info is not None:
+            baseline, batch_ids = batch_info
+            batch_matches = [m for m in pl_matches if m.id is not None and m.id in batch_ids]
+            if (
+                len(batch_matches) >= 2
+                and batch_matches[-1].id == pl_matches[-1].id
+                and batch_matches[-1].mmr_after == new_mmr
+                and batch_matches[-1].mmr_delta != observed_delta
+            ):
+                mid_mmr = new_mmr - observed_delta
+                earlier = batch_matches[:-1]
+                earlier_delta = mid_mmr - baseline
+                earlier_same = len({m.result for m in earlier}) == 1
+                earlier_dir_ok = (
+                    (earlier[0].result == "W" and earlier_delta >= 0)
+                    or (earlier[0].result == "L" and earlier_delta <= 0)
+                )
+                if (
+                    self._delta_matches_result(batch_matches[-1].result, observed_delta)
+                    and earlier_same
+                    and earlier_dir_ok
+                    and abs(earlier_delta) <= 65 * len(earlier)
+                ):
+                    count = len(earlier)
+                    sign = 1 if earlier_delta >= 0 else -1
+                    quotient, remainder = divmod(abs(earlier_delta), count)
+                    cursor = baseline
+                    for idx, match in enumerate(earlier):
+                        piece = sign * (quotient + (1 if idx < remainder else 0))
+                        after = cursor + piece
+                        match.mmr_before = cursor
+                        match.mmr_after = after
+                        match.mmr_delta = piece
+                        match.status = "reconciled"
+                        if match.id is not None:
+                            self._db.update_match_reconciliation(
+                                match.id,
+                                mmr_before=cursor,
+                                mmr_after=after,
+                                mmr_delta=piece,
+                                status="reconciled",
+                            )
+                        cursor = after
+
+                    last_m = batch_matches[-1]
+                    last_m.mmr_before = mid_mmr
+                    last_m.mmr_after = new_mmr
+                    last_m.mmr_delta = observed_delta
+                    last_m.status = "reconciled"
+                    if last_m.id is not None:
+                        self._db.update_match_reconciliation(
+                            last_m.id,
+                            mmr_before=mid_mmr,
+                            mmr_after=new_mmr,
+                            mmr_delta=observed_delta,
+                            status="reconciled",
+                        )
+                    self._last_distributed_batch.pop(playlist_id, None)
+                    get_logger().info(
+                        "[Session] Lote combinado refinado en pl=%d (%d partidos -> último %+d = %d)",
+                        playlist_id,
+                        len(batch_matches),
+                        observed_delta,
+                        new_mmr,
+                    )
+                    return True
+
         prev_m = pl_matches[-2]
         last_m = pl_matches[-1]
         if (
@@ -939,6 +1014,62 @@ class SessionManager:
                         status="reconciled",
                     )
                 cursor = after
+            self._last_distributed_batch.pop(pending[0].playlist_id, None)
+            return
+
+        # Mixed W + L pending batch (e.g. L + L + W with net -10): distribute MMR logically
+        # so every Win receives a positive gain, every Loss receives a negative drop,
+        # magnitudes stay close to the player's typical match delta, and sum == total_delta.
+        wins = [m for m in pending if m.result == "W"]
+        losses = [m for m in pending if m.result == "L"]
+        if wins and losses:
+            pid = pending[0].playlist_id
+            typical_mag = max(5, self._estimate_delta_magnitude(pid))
+            w_count = len(wins)
+            l_count = len(losses)
+            min_unit = max(1, min(5, typical_mag // 2))
+            raw_sw = round(((w_count + l_count) * typical_mag + total_delta) / 2.0)
+            sum_w = max(w_count * min_unit, total_delta + l_count * min_unit, raw_sw)
+            sum_l = sum_w - total_delta
+
+            w_q, w_rem = divmod(sum_w, w_count)
+            l_q, l_rem = divmod(sum_l, l_count)
+            w_idx = 0
+            l_idx = 0
+            cursor = baseline
+            for match in pending:
+                if match.result == "W":
+                    piece = w_q + (1 if w_idx < w_rem else 0)
+                    w_idx += 1
+                else:
+                    piece = -(l_q + (1 if l_idx < l_rem else 0))
+                    l_idx += 1
+                after = cursor + piece
+                match.mmr_before = cursor
+                match.mmr_after = after
+                match.mmr_delta = piece
+                match.status = "reconciled"
+                if match.id is not None:
+                    self._db.update_match_reconciliation(
+                        match.id,
+                        mmr_before=cursor,
+                        mmr_after=after,
+                        mmr_delta=piece,
+                        status="reconciled",
+                    )
+                cursor = after
+
+            batch_ids = [m.id for m in pending if m.id is not None]
+            if batch_ids:
+                self._last_distributed_batch[pid] = (baseline, batch_ids)
+            get_logger().info(
+                "[Session] Distribución lógica de lote mixto en pl=%d (%dW/%dL, neto %+d): %s",
+                pid,
+                w_count,
+                l_count,
+                total_delta,
+                ", ".join(f"#{m.sequence_number}({m.result} {m.mmr_delta:+d})" for m in pending),
+            )
             return
 
         for match in pending[:-1]:

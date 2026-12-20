@@ -55,6 +55,7 @@ type ServiceConfig struct {
 	PsyNetRequestTimeout time.Duration
 	RateLimitCooldown    time.Duration
 	AuthErrorCooldown    time.Duration
+	OnVersionMismatch    func()
 	Logger               *slog.Logger
 }
 
@@ -95,12 +96,13 @@ type skillJob struct {
 // enforces strict spacing between real calls, caches recent responses, and trips a
 // circuit breaker on rate-limit, auth, or version failures.
 type Service struct {
-	client      psynet.PsyNetClient
-	cache       *SkillCache
-	breaker     *CircuitBreaker
-	minInterval time.Duration
-	reqTimeout  time.Duration
-	logger      *slog.Logger
+	client            psynet.PsyNetClient
+	cache             *SkillCache
+	breaker           *CircuitBreaker
+	minInterval       time.Duration
+	reqTimeout        time.Duration
+	onVersionMismatch func()
+	logger            *slog.Logger
 	startedAt   time.Time
 
 	queue     chan *skillJob
@@ -144,9 +146,10 @@ func NewService(client psynet.PsyNetClient, cfg ServiceConfig) *Service {
 		client:      client,
 		cache:       NewSkillCache(cfg.CacheTTL, nil),
 		breaker:     NewCircuitBreaker(cfg.RateLimitCooldown, cfg.AuthErrorCooldown, nil),
-		minInterval: cfg.MinRequestInterval,
-		reqTimeout:  cfg.PsyNetRequestTimeout,
-		logger:      logger,
+		minInterval:       cfg.MinRequestInterval,
+		reqTimeout:        cfg.PsyNetRequestTimeout,
+		onVersionMismatch: cfg.OnVersionMismatch,
+		logger:            logger,
 		startedAt:   time.Now().UTC(),
 		queue:       make(chan *skillJob, cfg.MaxQueueSize),
 		workerCtx:   workerCtx,
@@ -250,6 +253,17 @@ func (s *Service) Health() HealthSnapshot {
 	}
 }
 
+// SetOnVersionMismatch registers a callback invoked whenever PsyNet rejects the game version.
+func (s *Service) SetOnVersionMismatch(fn func()) {
+	s.onVersionMismatch = fn
+}
+
+// ClearCooldown resets the circuit breaker (for example after auto-updating Rocket League build constants).
+func (s *Service) ClearCooldown() {
+	s.breaker.RecordSuccess()
+	s.logger.Info("circuit breaker cooldown cleared")
+}
+
 // RecordStartupFailure opens the circuit breaker when initial PsyNet authentication
 // fails due to rate limits, invalid credentials, or a game patch, preventing aggressive retries.
 func (s *Service) RecordStartupFailure(err error) {
@@ -268,9 +282,12 @@ func (s *Service) RecordStartupFailure(err error) {
 		cooldown := s.breaker.TripAuthOrVersion(classified.Kind)
 		s.logger.Error("STARTUP FAILED - PSYNET VERSION/BUILD REJECTED: Rocket League likely released a patch; pausing retries",
 			slog.Int("cooldown_seconds", RetryAfterSeconds(cooldown)),
-			slog.String("action_required", "Update github.com/dank/rlapi or set RL_GAME_VERSION, RL_FEATURE_SET, and RL_BUILD_SECRET in .env"),
+			slog.String("action_required", "Auto-checking dank/rlapi on GitHub (or set RL_GAME_VERSION, RL_FEATURE_SET, RL_BUILD_SECRET in .env)"),
 			slog.Any("cause", err),
 		)
+		if s.onVersionMismatch != nil {
+			s.onVersionMismatch()
+		}
 	case psynet.ErrKindAuthFailed:
 		cooldown := s.breaker.TripAuthOrVersion(classified.Kind)
 		s.logger.Error("STARTUP FAILED - EPIC/PSYNET AUTHENTICATION FAILED: pausing retries",
@@ -448,9 +465,12 @@ func (s *Service) processJob(job *skillJob) {
 			s.logger.Error("PSYNET VERSION/BUILD REJECTED: Rocket League likely released a new patch; pausing upstream retries",
 				slog.String("error_kind", string(classified.Kind)),
 				slog.Int("cooldown_seconds", RetryAfterSeconds(cooldown)),
-				slog.String("action_required", "Update github.com/dank/rlapi or set RL_GAME_VERSION, RL_FEATURE_SET, and RL_BUILD_SECRET in .env"),
+				slog.String("action_required", "Auto-checking dank/rlapi on GitHub (or set RL_GAME_VERSION, RL_FEATURE_SET, RL_BUILD_SECRET in .env)"),
 				slog.Any("cause", err),
 			)
+			if s.onVersionMismatch != nil {
+				s.onVersionMismatch()
+			}
 			job.respCh <- jobResult{
 				err: &CooldownError{Reason: classified.Kind, RetryAfter: cooldown, Cause: classified},
 			}

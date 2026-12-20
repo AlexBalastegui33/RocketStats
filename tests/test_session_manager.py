@@ -749,4 +749,47 @@ def test_abandoned_loss_followed_by_win_reconciles_net_zero_mmr_without_ocr(tmp_
     assert pl.current_mmr == 912
     assert pl.net_mmr_delta == 14
     assert all(m.status == "reconciled" for m in snap_final.matches)
+    # Match #2 (L) and Match #3 (W) must have realistic opposite deltas summing to 0 (not None / +0)
+    assert snap_final.matches[1].mmr_delta is not None and snap_final.matches[1].mmr_delta < 0
+    assert snap_final.matches[2].mmr_delta is not None and snap_final.matches[2].mmr_delta > 0
+    assert (snap_final.matches[1].mmr_delta + snap_final.matches[2].mmr_delta) == 0
+    db.close()
+
+
+def test_two_pending_losses_then_win_distributes_realistic_deltas_exact_sum(tmp_path: Path) -> None:
+    """Reproduce exact 2026-12-20 session: 1388 -> #1 L (OT leave), #2 L (rage quit),
+    #3 W (3-1), then Launch.log reports 1378 (-10 net). Win MUST get positive MMR,
+    losses negative MMR, continuous chain, and exact sum == -10."""
+    clock = FakeClock(datetime(2026, 12, 20, 0, 5, 0, tzinfo=timezone.utc))
+    db = TrackerDatabase(tmp_path / "two_l_one_w.db")
+    mgr = SessionManager(db, clock=clock)
+
+    mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1388, timestamp=clock.advance(seconds=5)))
+    # #1 L 3-4 (pending)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="g1", timestamp=clock.advance(seconds=10)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="L", score_for=3, score_against=4, match_guid="g1", timestamp=clock.advance(minutes=7))
+    )
+    # #2 L 1-3 (pending)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="g2", timestamp=clock.advance(seconds=20)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="L", score_for=1, score_against=3, match_guid="g2", timestamp=clock.advance(minutes=2))
+    )
+    # #3 W 3-1 (pending)
+    mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="g3", timestamp=clock.advance(seconds=20)))
+    mgr.handle_match_ended(
+        MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=1, match_guid="g3", timestamp=clock.advance(minutes=6))
+    )
+
+    # Launch.log confirms 1378 (net -10 across L, L, W)
+    snap = mgr.handle_skill_update(
+        SkillUpdateEvent(playlist_id=11, mmr=1378, source="launch_log", timestamp=clock.advance(seconds=8))
+    )
+    m1, m2, m3 = snap.matches
+    assert m1.mmr_delta == -10 and m1.mmr_before == 1388 and m1.mmr_after == 1378
+    assert m2.mmr_delta == -10 and m2.mmr_before == 1378 and m2.mmr_after == 1368
+    assert m3.mmr_delta == 10 and m3.mmr_before == 1368 and m3.mmr_after == 1378
+    assert (m1.mmr_delta + m2.mmr_delta + m3.mmr_delta) == -10
+    assert snap.playlists[11].current_mmr == 1378
+    assert snap.playlists[11].pending_matches == 0
     db.close()

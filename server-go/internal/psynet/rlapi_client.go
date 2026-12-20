@@ -20,6 +20,7 @@ type RLAPIConfig struct {
 	FeatureSet             string
 	BuildSecret            string
 	SessionRefreshInterval time.Duration
+	OnVersionMismatch      func()
 	Logger                 *slog.Logger
 }
 
@@ -32,10 +33,12 @@ type RLAPIClient struct {
 	logger *slog.Logger
 	cfg    RLAPIConfig
 
-	mu      sync.Mutex
-	rpc     *rlapi.PsyNetRPC
-	session *StoredSession
-	closed  bool
+	mu                sync.Mutex
+	rpc               *rlapi.PsyNetRPC
+	session           *StoredSession
+	activeBuildSecret string
+	onVersionMismatch func()
+	closed            bool
 
 	stopKeeper context.CancelFunc
 	keeperWG   sync.WaitGroup
@@ -68,18 +71,73 @@ func NewRLAPIClient(cfg RLAPIConfig) *RLAPIClient {
 	}
 
 	return &RLAPIClient{
-		egs:    rlapi.NewEGS(),
-		psynet: pn,
-		store:  NewSessionStore(cfg.SessionFile),
-		logger: logger,
-		cfg:    cfg,
+		egs:               rlapi.NewEGS(),
+		psynet:            pn,
+		store:             NewSessionStore(cfg.SessionFile),
+		logger:            logger,
+		cfg:               cfg,
+		activeBuildSecret: cfg.BuildSecret,
+		onVersionMismatch: cfg.OnVersionMismatch,
 	}
+}
+
+// SetOnVersionMismatch registers a callback invoked whenever PsyNet rejects the build version.
+func (c *RLAPIClient) SetOnVersionMismatch(fn func()) {
+	c.mu.Lock()
+	c.onVersionMismatch = fn
+	c.mu.Unlock()
 }
 
 // ActiveBuildMetadata returns the active game version, feature set, and whether a custom build secret is set.
 func (c *RLAPIClient) ActiveBuildMetadata() (gameVersion, featureSet string, customSecret bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	v, fs := c.psynet.GetVersion()
-	return v, fs, c.cfg.BuildSecret != ""
+	return v, fs, c.activeBuildSecret != ""
+}
+
+// ActiveBuildInfo returns the current Rocket League build constants in use by this client.
+func (c *RLAPIClient) ActiveBuildInfo() BuildInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, fs := c.psynet.GetVersion()
+	return BuildInfo{
+		GameVersion: v,
+		FeatureSet:  fs,
+		BuildSecret: c.activeBuildSecret,
+	}
+}
+
+// ApplyBuildInfo hot-updates the Rocket League game version, feature set, and build secret
+// and drops any stale WebSocket so the next connect uses the new constants.
+func (c *RLAPIClient) ApplyBuildInfo(info BuildInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if info.GameVersion != "" || info.FeatureSet != "" {
+		curVer, curFS := c.psynet.GetVersion()
+		if info.GameVersion != "" {
+			curVer = info.GameVersion
+		}
+		if info.FeatureSet != "" {
+			curFS = info.FeatureSet
+		}
+		c.psynet.SetVersion(curVer, curFS)
+	}
+	if info.BuildSecret != "" {
+		c.psynet.SetBuildSecret(info.BuildSecret)
+		c.activeBuildSecret = info.BuildSecret
+	}
+	if c.rpc != nil {
+		_ = c.rpc.Close()
+		c.rpc = nil
+	}
+}
+
+// Reconnect forces a clean WebSocket reconnection to PsyNet using the active build constants.
+func (c *RLAPIClient) Reconnect(ctx context.Context) error {
+	_, err := c.reconnect(ctx)
+	return err
 }
 
 // Connect establishes the Epic/EOS session and opens the PsyNet WebSocket connection.
@@ -120,6 +178,14 @@ func (c *RLAPIClient) StartSessionKeeper(parent context.Context) {
 						slog.String("hint", "if auth failed, re-run with -auth-device or -auth-code"),
 						slog.Any("err", err),
 					)
+					if classified.Kind == ErrKindVersionMismatch {
+						c.mu.Lock()
+						cb := c.onVersionMismatch
+						c.mu.Unlock()
+						if cb != nil {
+							cb()
+						}
+					}
 				} else {
 					c.logger.Info("periodic epic session refresh succeeded and saved to disk")
 				}

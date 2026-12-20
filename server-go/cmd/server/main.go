@@ -97,6 +97,18 @@ func main() {
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
+	versionUpdater := psynet.NewVersionAutoUpdater(appCtx, psynet.VersionAutoUpdaterConfig{
+		Target:        rlClient,
+		EnvFilePath:   *envFile,
+		RetryInterval: psynet.DefaultVersionRetryInterval,
+		OnUpdated: func(info psynet.BuildInfo) {
+			svc.ClearCooldown()
+		},
+		Logger: logger,
+	})
+	rlClient.SetOnVersionMismatch(versionUpdater.NotifyVersionMismatch)
+	svc.SetOnVersionMismatch(versionUpdater.NotifyVersionMismatch)
+
 	// Attempt initial connection to PsyNet so auth/version issues are visible immediately.
 	initCtx, cancelInit := context.WithTimeout(appCtx, 20*time.Second)
 	if err := rlClient.Connect(initCtx); err != nil {
@@ -140,6 +152,7 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http server graceful shutdown error", slog.Any("err", err))
 	}
+	versionUpdater.Close()
 	if err := svc.Close(); err != nil {
 		logger.Warn("error while closing bridge service", slog.Any("err", err))
 	}
