@@ -331,3 +331,60 @@ class LiveScoreEvent:
     score_against: int
     is_final: bool = False
     timestamp: datetime = field(default_factory=utc_now)
+
+
+@dataclass(frozen=True)
+class MatchGoalTelemetry:
+    """Single goal event in a match timeline (tracks team + whether local player scored/assisted)."""
+
+    goal_index: int
+    clock_seconds: float | None
+    is_overtime: bool
+    is_for_us: bool
+    scored_by_local: bool = False
+    assisted_by_local: bool = False
+    goal_speed: float | None = None
+    score_for_after: int = 0
+    score_against_after: int = 0
+
+
+@dataclass(frozen=True)
+class MatchEventTelemetry:
+    """Personal or match-level discrete event emitted by TAStatsAPI during gameplay."""
+
+    event_type: str
+    clock_seconds: float | None
+    is_overtime: bool
+    payload_json: str = "{}"
+
+
+@dataclass(frozen=True)
+class MatchTelemetryEvent:
+    """Complete personal match statistics collected from TAStatsAPI for match_telemetry.db."""
+
+    match_guid: str
+    playlist_id: int | None
+    arena: str
+    result: MatchResult
+    score_for: int
+    score_against: int
+    went_overtime: bool
+    overtime_seconds: int
+    duration_seconds: int
+    ended_early: bool
+    is_mvp: bool
+    local_player_id: str
+    local_nickname: str
+    local_team_num: int | None
+    score: int
+    goals: int
+    assists: int
+    saves: int
+    shots: int
+    demos: int
+    touches: int
+    car_touches: int
+    loadout_json: str = "{}"
+    goals_timeline: tuple[MatchGoalTelemetry, ...] = ()
+    events: tuple[MatchEventTelemetry, ...] = ()
+    played_at: datetime = field(default_factory=utc_now)

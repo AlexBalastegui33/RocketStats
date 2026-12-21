@@ -34,13 +34,12 @@ from PySide6.QtWidgets import (
 from src.config import MAX_UI_SCALE, MIN_UI_SCALE, clamp_ui_scale
 from src.dashboard_analytics import get_playlist_rank_bands
 from src.models import (
-    PLAYLISTS,
     MatchRecord,
     PlaylistSessionStats,
     SessionSnapshot,
     format_mmr_delta,
 )
-from src.rank_thresholds import rank_tint_rgb
+from src.rank_thresholds import DIV_ROMAN, compute_rank_progress, rank_tint_rgb, tier_name
 from src.ui.overlay_controls import OverlayEyeButton
 
 # Palette constants (Modern Dark HUD)
@@ -120,12 +119,38 @@ class MmrSparklineWidget(QWidget):
 
     def set_scale(self, scale: float) -> None:
         self._scale = clamp_ui_scale(scale)
-        min_h = max(56, round(86 * self._scale))
-        max_h = max(62, round(96 * self._scale))
+        min_h = max(76, round(118 * self._scale))
+        max_h = max(84, round(128 * self._scale))
         self.setMinimumHeight(min_h)
         self.setMaximumHeight(max_h)
         self.updateGeometry()
         self.update()
+
+    @staticmethod
+    def compute_y_bounds(
+        values: list[int],
+        baseline: int,
+        playlist_id: int,
+    ) -> tuple[float, float]:
+        """Compute Y-axis bounds with vertical headroom revealing nearby division lines."""
+        min_v = min(min(values), baseline)
+        max_v = max(max(values), baseline)
+        raw_span = max_v - min_v
+        base_pad = max(18.0, raw_span * 0.22)
+
+        hi_prog = compute_rank_progress(playlist_id, max_v)
+        lo_prog = compute_rank_progress(playlist_id, min_v)
+
+        target_hi = max(float(max_v) + base_pad, float(hi_prog.next_mmr) + 12.0)
+        target_lo = min(float(min_v) - base_pad, float(lo_prog.prev_mmr) - 10.0)
+
+        max_extra = max(55.0, raw_span * 0.65)
+        max_v_plot = min(target_hi, float(max_v) + max_extra)
+        min_v_plot = max(target_lo, float(min_v) - max_extra)
+        if max_v_plot <= min_v_plot:
+            max_v_plot = float(max_v) + 20.0
+            min_v_plot = float(min_v) - 20.0
+        return min_v_plot, max_v_plot
 
     def set_data(
         self,
@@ -197,15 +222,7 @@ class MmrSparklineWidget(QWidget):
         values = all_values
         confirmed_count = len(self._history)
         baseline = self._start_mmr if self._start_mmr is not None else values[0]
-        min_v = min(min(values), baseline)
-        max_v = max(max(values), baseline)
-        if max_v == min_v:
-            min_v_plot = float(min_v - 5)
-            max_v_plot = float(max_v + 5)
-        else:
-            margin = max(2.0, (max_v - min_v) * 0.14)
-            min_v_plot = float(min_v) - margin
-            max_v_plot = float(max_v) + margin
+        min_v_plot, max_v_plot = self.compute_y_bounds(values, baseline, self._playlist_id)
 
         span = max(1.0, max_v_plot - min_v_plot)
 
@@ -224,8 +241,11 @@ class MmrSparklineWidget(QWidget):
             if b.max_mmr >= min_v_plot - 40 and b.min_mmr <= max_v_plot + 40
         ]
         if visible_bands:
+            div_font = QFont("Cascadia Mono")
+            div_font.setPointSizeF(max(5.5, 6.6 * s))
             painter.save()
             painter.setClipRect(plot)
+            last_guide_label_y = -100.0
             for band in visible_bands:
                 r, g, b_col = rank_tint_rgb(band.tier)
                 next_band = next((nb for nb in rank_bands if nb.tier == band.tier + 1), None)
@@ -249,26 +269,64 @@ class MmrSparklineWidget(QWidget):
 
                 if band.division_thresholds:
                     full_band_h = abs(to_y(float(band_top_mmr)) - to_y(float(band.min_mmr)))
-                    if full_band_h / 4.0 >= 10.0 * s:
+                    per_div_px = full_band_h / 4.0
+                    if per_div_px >= 10.0 * s:
                         div_pen = QPen(
-                            QColor(r, g, b_col, 42),
+                            QColor(r, g, b_col, 52),
                             max(0.8, 0.9 * s),
                             Qt.PenStyle.CustomDashLine,
                         )
                         div_pen.setDashPattern([3.0, 5.0])
-                        painter.setPen(div_pen)
-                        for _div_idx, div_mmr in band.division_thresholds:
+                        for div_idx, div_mmr in band.division_thresholds:
                             y_div = to_y(float(div_mmr))
                             if plot.top() + 2.0 <= y_div <= plot.bottom() - 2.0:
+                                painter.setPen(div_pen)
                                 painter.drawLine(
                                     QPointF(plot.left() + 2.5 * s, y_div),
                                     QPointF(plot.right(), y_div),
                                 )
+                                if (
+                                    per_div_px >= 14.0 * s
+                                    and 0 <= div_idx < len(DIV_ROMAN)
+                                    and abs(y_div - last_guide_label_y) >= 12.0 * s
+                                ):
+                                    last_guide_label_y = y_div
+                                    painter.setFont(div_font)
+                                    painter.setPen(QColor(r, g, b_col, 155))
+                                    lbl_h = 10.5 * s
+                                    if y_div >= plot.top() + lbl_h + 1.0:
+                                        lbl_y = y_div - lbl_h - 0.5
+                                        v_align = Qt.AlignmentFlag.AlignBottom
+                                    else:
+                                        lbl_y = y_div + 1.0
+                                        v_align = Qt.AlignmentFlag.AlignTop
+                                    painter.drawText(
+                                        QRectF(plot.right() - 78.0 * s, lbl_y, 75.0 * s, lbl_h),
+                                        Qt.AlignmentFlag.AlignRight | v_align,
+                                        f"Div {DIV_ROMAN[div_idx]} · {div_mmr}",
+                                    )
 
                 y_line = to_y(float(band.min_mmr))
                 if plot.top() <= y_line <= plot.bottom():
-                    painter.setPen(QPen(QColor(r, g, b_col, 55), max(0.8, 1.0 * s)))
+                    painter.setPen(QPen(QColor(r, g, b_col, 72), max(0.8, 1.0 * s)))
                     painter.drawLine(QPointF(plot.left(), y_line), QPointF(plot.right(), y_line))
+                    if (
+                        abs(y_line - last_guide_label_y) >= 12.0 * s
+                        and y_line >= plot.top() + 11.0 * s
+                    ):
+                        last_guide_label_y = y_line
+                        painter.setFont(div_font)
+                        painter.setPen(QColor(r, g, b_col, 175))
+                        painter.drawText(
+                            QRectF(
+                                plot.right() - 108.0 * s,
+                                y_line - 11.0 * s,
+                                105.0 * s,
+                                10.5 * s,
+                            ),
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+                            f"{tier_name(band.tier)} · {band.min_mmr}",
+                        )
             painter.restore()
 
         # Dashed baseline at session start MMR
@@ -337,7 +395,7 @@ class MmrSparklineWidget(QWidget):
             painter.setBrush(dot_color)
             painter.drawEllipse(pt, radius, radius)
 
-        # Left-axis Min/Max numeric labels (tabular font)
+        # Left-axis plot top/bottom MMR labels (matching padded bounds accurately)
         axis_font = QFont("Consolas")
         axis_font.setPointSizeF(max(5.5, 8.0 * s))
         painter.setFont(axis_font)
@@ -346,12 +404,12 @@ class MmrSparklineWidget(QWidget):
         painter.drawText(
             QRectF(rect.left() + 4.0 * s, plot.top() - 6.0 * s, pad_left - 8.0 * s, label_h),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            str(max(values)),
+            str(round(max_v_plot)),
         )
         painter.drawText(
             QRectF(rect.left() + 4.0 * s, plot.bottom() - 8.0 * s, pad_left - 8.0 * s, label_h),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            str(min(values)),
+            str(round(min_v_plot)),
         )
 
 
@@ -442,7 +500,7 @@ class OverlayWindow(QWidget):
 
     position_changed = Signal(int, int)
     scale_changed = Signal(float)
-    playlist_selected = Signal(int)
+    sync_mmr_requested = Signal()
     visibility_toggled = Signal(bool)
 
     SCALE_STEP = 0.05
@@ -477,7 +535,12 @@ class OverlayWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._preferred_pos = QPoint(x, y)
         self._last_snapshot: SessionSnapshot | None = None
-        self._playlist_buttons: dict[int, QPushButton] = {}
+        self._sync_state: str = "idle"
+
+        self._sync_reset_timer = QTimer(self)
+        self._sync_reset_timer.setSingleShot(True)
+        self._sync_reset_timer.setInterval(2500)
+        self._sync_reset_timer.timeout.connect(lambda: self.set_sync_state("idle"))
 
         self._wheel_save_timer = QTimer(self)
         self._wheel_save_timer.setSingleShot(True)
@@ -489,13 +552,18 @@ class OverlayWindow(QWidget):
         self.move(x, y)
         self._refresh_visual_mode()
 
+    def _effective_click_through(self) -> bool:
+        """Stay click-through while compact & locked; allow clicking F8 Sync MMR when expanded."""
+        return self._locked and not self._expanded
+
     def _setup_window_flags(self) -> None:
         flags = (
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
-        if self._locked:
+        if self._effective_click_through():
             flags |= Qt.WindowType.WindowTransparentForInput
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -557,19 +625,14 @@ class OverlayWindow(QWidget):
         )
         self._meta_row.addWidget(self._summary_label, 1)
 
-        self._playlist_btn_bar = QWidget(self._expanded_panel)
-        self._playlist_btn_layout = QHBoxLayout(self._playlist_btn_bar)
-        self._playlist_btn_layout.setContentsMargins(0, 0, 0, 0)
-        self._playlist_btn_layout.setSpacing(4)
-        for pid in (11, 13, 10):
-            info = PLAYLISTS[pid]
-            btn = QPushButton(info.short_name, self._playlist_btn_bar)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _checked=False, p=pid: self.playlist_selected.emit(p))
-            self._playlist_buttons[pid] = btn
-            self._playlist_btn_layout.addWidget(btn)
+        self._sync_mmr_btn = QPushButton("↻ Sincronizar MMR", self._expanded_panel)
+        self._sync_mmr_btn.setObjectName("syncMmrBtn")
+        self._sync_mmr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sync_mmr_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._sync_mmr_btn.setToolTip("Consultar y sincronizar tu MMR manualmente desde PsyNet")
+        self._sync_mmr_btn.clicked.connect(self._on_sync_mmr_clicked)
         self._meta_row.addWidget(
-            self._playlist_btn_bar,
+            self._sync_mmr_btn,
             0,
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
         )
@@ -693,7 +756,7 @@ class OverlayWindow(QWidget):
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
-        _apply_win32_click_through(int(self.winId()), self._locked)
+        _apply_win32_click_through(int(self.winId()), self._effective_click_through())
         self._position_resize_grip()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -752,21 +815,55 @@ class OverlayWindow(QWidget):
     def adjust_scale(self, delta: float, *, emit: bool = True) -> None:
         self.set_scale(self._scale + delta, emit=emit)
 
+    def _on_sync_mmr_clicked(self) -> None:
+        if self._sync_state == "syncing":
+            return
+        self.sync_mmr_requested.emit()
+
+    def set_sync_state(self, state: str) -> None:
+        """Update visual feedback on the F8 manual MMR sync button ('idle'|'syncing'|'ok'|'error')."""
+        self._sync_reset_timer.stop()
+        self._sync_state = state
+        if state == "syncing":
+            self._sync_mmr_btn.setText("↻ Sincronizando...")
+            self._sync_mmr_btn.setEnabled(False)
+        elif state == "ok":
+            self._sync_mmr_btn.setText("✓ MMR sincronizado")
+            self._sync_mmr_btn.setEnabled(True)
+            self._sync_reset_timer.start()
+        elif state == "error":
+            self._sync_mmr_btn.setText("! Error de sync")
+            self._sync_mmr_btn.setEnabled(True)
+            self._sync_reset_timer.start()
+        else:
+            self._sync_state = "idle"
+            self._sync_mmr_btn.setText("↻ Sincronizar MMR")
+            self._sync_mmr_btn.setEnabled(True)
+        self._sync_mmr_btn.setProperty("syncState", self._sync_state)
+        self._sync_mmr_btn.style().unpolish(self._sync_mmr_btn)
+        self._sync_mmr_btn.style().polish(self._sync_mmr_btn)
+
     def set_locked(self, locked: bool) -> None:
         if self._locked == locked:
             return
         self._locked = locked
-        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, locked)
+        ct = self._effective_click_through()
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, ct)
         self._refresh_visual_mode()
         self._apply_visibility()
         if self.isVisible():
-            _apply_win32_click_through(int(self.winId()), locked)
+            _apply_win32_click_through(int(self.winId()), ct)
 
     def set_expanded(self, expanded: bool) -> None:
         if self._expanded == expanded:
             return
         self._expanded = expanded
+        ct = self._effective_click_through()
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, ct)
         self._refresh_visual_mode()
+        self._apply_visibility()
+        if self.isVisible():
+            _apply_win32_click_through(int(self.winId()), ct)
 
     def set_auto_hide(self, enabled: bool) -> None:
         self._auto_hide_in_match = enabled
@@ -870,7 +967,6 @@ class OverlayWindow(QWidget):
         )
         self._card_layout.setSpacing(self._px(8, minimum=4))
         self._pill_row.setSpacing(self._px(6, minimum=3))
-        self._playlist_btn_layout.setSpacing(self._px(4, minimum=2))
         self._footer_layout.setContentsMargins(
             0,
             self._px(2, minimum=1),
@@ -918,11 +1014,10 @@ class OverlayWindow(QWidget):
         self._scale_down_btn.setEnabled(s > MIN_UI_SCALE + 0.005)
         self._scale_up_btn.setEnabled(s < MAX_UI_SCALE - 0.005)
 
-        pl_btn_h = self._px(20, minimum=14)
-        pl_btn_font = self._ui_font(7.0, weight=QFont.Weight.DemiBold)
-        for btn in self._playlist_buttons.values():
-            btn.setFixedHeight(pl_btn_h)
-            btn.setFont(pl_btn_font)
+        sync_btn_h = self._px(21, minimum=15)
+        sync_btn_font = self._ui_font(7.2, weight=QFont.Weight.DemiBold)
+        self._sync_mmr_btn.setFixedHeight(sync_btn_h)
+        self._sync_mmr_btn.setFont(sync_btn_font)
 
         self._sparkline.set_scale(s)
 
@@ -988,6 +1083,33 @@ class OverlayWindow(QWidget):
             QPushButton#eyeToggleBtn[overlayHidden="true"]:hover {{
                 background-color: rgba(244, 63, 94, 82);
             }}
+            QPushButton#syncMmrBtn {{
+                background-color: rgba(56, 189, 248, 28);
+                color: {COLOR_ACCENT};
+                border: 1px solid rgba(56, 189, 248, 120);
+                border-radius: {self._px(5, minimum=3)}px;
+                padding: 0px {self._px(8, minimum=5)}px;
+            }}
+            QPushButton#syncMmrBtn:hover {{
+                background-color: rgba(56, 189, 248, 55);
+                color: {COLOR_TEXT_PRIMARY};
+                border-color: rgba(56, 189, 248, 185);
+            }}
+            QPushButton#syncMmrBtn:disabled {{
+                background-color: rgba(255, 255, 255, 12);
+                color: {COLOR_TEXT_MUTED};
+                border-color: rgba(255, 255, 255, 24);
+            }}
+            QPushButton#syncMmrBtn[syncState="ok"] {{
+                background-color: rgba(16, 185, 129, 34);
+                color: {COLOR_POSITIVE};
+                border-color: rgba(16, 185, 129, 140);
+            }}
+            QPushButton#syncMmrBtn[syncState="error"] {{
+                background-color: rgba(244, 63, 94, 34);
+                color: {COLOR_NEGATIVE};
+                border-color: rgba(244, 63, 94, 140);
+            }}
             QFrame#debugBox {{
                 background-color: rgba(15, 23, 42, 185);
                 border: 1px solid rgba(244, 63, 94, 95);
@@ -995,9 +1117,6 @@ class OverlayWindow(QWidget):
             }}
             """
         )
-
-        if self._last_snapshot is not None:
-            self._update_playlist_buttons(self._last_snapshot.active_playlist_id)
 
         self._unlock_bar.setVisible(not self._locked)
         self._resize_grip.setVisible(not self._locked)
@@ -1069,7 +1188,7 @@ class OverlayWindow(QWidget):
             was_visible = self.isVisible()
             if not was_visible:
                 self.show()
-            _apply_win32_click_through(int(self.winId()), self._locked)
+            _apply_win32_click_through(int(self.winId()), self._effective_click_through())
             if not was_visible and self._on_shown_callback is not None:
                 self._on_shown_callback()
 
@@ -1081,7 +1200,6 @@ class OverlayWindow(QWidget):
         self._pill_label.setText(self._render_compact_html(pl))
         self._sync_footer_visibility()
         self._summary_label.setText(self._render_summary_html(pl, snapshot.total_matches))
-        self._update_playlist_buttons(snapshot.active_playlist_id)
         self._sparkline.set_data(
             pl.mmr_history,
             pl.start_mmr,
@@ -1173,39 +1291,6 @@ class OverlayWindow(QWidget):
             f" • Sesión:&nbsp;<b style='color:{COLOR_TEXT_PRIMARY};'>{total_matches}</b>"
             f"{extra_line}</span>"
         )
-
-    def _update_playlist_buttons(self, active_playlist_id: int) -> None:
-        radius = self._px(5, minimum=3)
-        pad_h = self._px(7, minimum=4)
-        for pid, btn in self._playlist_buttons.items():
-            if pid == active_playlist_id:
-                btn.setStyleSheet(
-                    f"""
-                    QPushButton {{
-                        background-color: rgba(56, 189, 248, 45);
-                        color: {COLOR_ACCENT};
-                        border: 1px solid rgba(56, 189, 248, 160);
-                        border-radius: {radius}px;
-                        padding: 0px {pad_h}px;
-                    }}
-                    """
-                )
-            else:
-                btn.setStyleSheet(
-                    f"""
-                    QPushButton {{
-                        background-color: rgba(255, 255, 255, 10);
-                        color: {COLOR_TEXT_SECONDARY};
-                        border: 1px solid rgba(255, 255, 255, 20);
-                        border-radius: {radius}px;
-                        padding: 0px {pad_h}px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: rgba(255, 255, 255, 24);
-                        color: {COLOR_TEXT_PRIMARY};
-                    }}
-                    """
-                )
 
     def _render_recent_matches_html(self, matches: list[MatchRecord]) -> str:
         if not matches:

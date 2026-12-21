@@ -110,6 +110,7 @@ class AppConfig:
     stats_api_port: int = 49123
     launch_log_path: str = ""
     db_path: str = "data/tracker.db"
+    telemetry_db_path: str = "data/match_telemetry.db"
     hotkey_toggle_expand: str = "F8"
     hotkey_toggle_lock: str = "F9"
     hotkey_restore_session: str = "F10"
@@ -150,6 +151,14 @@ class AppConfig:
     def resolve_db_path(self, base_dir: Path | None = None) -> Path:
         """Resolve SQLite database path relative to app data dir when not absolute."""
         raw = Path(self.db_path)
+        if raw.is_absolute():
+            return raw
+        root = base_dir if base_dir is not None else default_app_data_dir()
+        return root / raw
+
+    def resolve_telemetry_db_path(self, base_dir: Path | None = None) -> Path:
+        """Resolve personal match telemetry SQLite path relative to app data dir."""
+        raw = Path(self.telemetry_db_path)
         if raw.is_absolute():
             return raw
         root = base_dir if base_dir is not None else default_app_data_dir()

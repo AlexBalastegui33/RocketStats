@@ -43,12 +43,14 @@ from src.models import (
     LobbyRosterEvent,
     MatchEndedEvent,
     MatchStartedEvent,
+    MatchTelemetryEvent,
     PlayerRoleStats,
     SessionSnapshot,
     SkillUpdateEvent,
     playlist_short_name,
 )
 from src.session_manager import SessionManager
+from src.telemetry_database import MatchTelemetryDatabase
 from src.system.autostart import is_autostart_enabled, set_autostart
 from src.system.game_watcher import GamePresenceWatcher
 from src.system.single_instance import SingleInstanceLock
@@ -90,6 +92,7 @@ class TrackerController(QObject):
         config_path: Path | None,
         db: TrackerDatabase,
         *,
+        telemetry_db: MatchTelemetryDatabase | None = None,
         simulate: bool = False,
         debug_log: bool = False,
         force_expanded: bool = False,
@@ -101,6 +104,7 @@ class TrackerController(QObject):
         self._config = config
         self._config_path = config_path
         self._db = db
+        self._telemetry_db = telemetry_db
         self._simulate = simulate
         self._debug_log = debug_log
         self._always_show = always_show
@@ -255,7 +259,7 @@ class TrackerController(QObject):
         self._overlay.position_changed.connect(self._on_position_changed)
         self._overlay.scale_changed.connect(self._on_scale_changed)
         self._overlay.visibility_toggled.connect(self._on_mmr_overlay_visibility_toggled)
-        self._overlay.playlist_selected.connect(self._on_manual_playlist_selected)
+        self._overlay.sync_mmr_requested.connect(self._on_manual_sync_mmr_requested)
 
         self._rank_overlay.position_changed.connect(self._on_rank_overlay_position_changed)
         self._rank_overlay.scale_changed.connect(self._on_rank_overlay_scale_changed)
@@ -459,6 +463,7 @@ class TrackerController(QObject):
         api_worker.match_destroyed.connect(self._handle_match_destroyed)
         api_worker.lobby_roster_updated.connect(self._handle_lobby_roster_updated)
         api_worker.kickoff_started.connect(self._handle_kickoff_started)
+        api_worker.match_telemetry_ready.connect(self._handle_match_telemetry)
         api_worker.connection_changed.connect(self._on_stats_api_connection)
         api_thread.start()
         self._threads.append(api_thread)
@@ -569,6 +574,32 @@ class TrackerController(QObject):
     def _handle_kickoff_started(self, match_guid: str) -> None:
         """Fade out the pre-kickoff lobby overlay once the countdown finishes."""
         self._lobby_overlay.fade_out_and_hide(match_guid)
+
+    def _handle_match_telemetry(self, event: MatchTelemetryEvent) -> None:
+        """Persist personal live-match stats into data/match_telemetry.db (1 write per match)."""
+        if self._telemetry_db is None:
+            return
+        if self._telemetry_db.save_match_telemetry(event):
+            get_logger().info(
+                "[Telemetry] Guardado partido en match_telemetry.db: guid=%s pl=%s arena=%s "
+                "%s %d-%d score=%d G=%d A=%d S=%d Sh=%d D=%d T=%d CT=%d goals_tl=%d events=%d",
+                event.match_guid,
+                event.playlist_id,
+                event.arena or "-",
+                event.result,
+                event.score_for,
+                event.score_against,
+                event.score,
+                event.goals,
+                event.assists,
+                event.saves,
+                event.shots,
+                event.demos,
+                event.touches,
+                event.car_touches,
+                len(event.goals_timeline),
+                len(event.events),
+            )
 
     def _handle_match_destroyed(self, match_guid: str) -> None:
         """Triggered instantaneously by TAStatsAPI when leaving a match/post-game lobby."""
@@ -903,8 +934,73 @@ class TrackerController(QObject):
                     )
                     self._start_bridge_post_match_timer(4000)
 
+    def _on_manual_sync_mmr_requested(self) -> None:
+        """Handle manual 'Sincronizar MMR' button click in the F8 expanded panel."""
+        if self._simulate:
+            self._overlay.set_sync_state("ok")
+            return
+        if not self._config.mmr_bridge_enabled:
+            self._set_debug_issue("bridge", "Bridge MMR desactivado en configuración.")
+            self._overlay.set_sync_state("error")
+            return
+        creds = self._bridge_credentials()
+        if creds is None:
+            self._set_debug_issue(
+                "bridge",
+                "Falta API Key o Steam/Epic ID para sincronizar MMR manualmente.",
+            )
+            self._overlay.set_sync_state("error")
+            return
+        base_url, api_key, platform, player_id = creds
+        self._overlay.set_sync_state("syncing")
+        get_logger().info("[MMRBridge] Sincronización manual solicitada desde F8.")
+        started = self._mmr_bridge.fetch_async(
+            base_url=base_url,
+            api_key=api_key,
+            platform=platform,
+            player_id=player_id,
+            username=self._config.local_player_name,
+            reason="manual",
+        )
+        if started:
+            self._last_bridge_request_monotonic = time.monotonic()
+            self._reset_bridge_pending_retry_timer()
+        else:
+            self._overlay.set_sync_state("error")
+
     def _on_bridge_mmr_fetched(self, result: BridgeLookupResult) -> None:
         self._clear_debug_issue("bridge")
+        if result.reason == "manual":
+            applied: list[str] = []
+            for pid in PLAYLISTS:
+                entry = result.playlists.get(pid)
+                if entry is None:
+                    continue
+                self._handle_skill_update(
+                    SkillUpdateEvent(
+                        playlist_id=pid,
+                        mmr=entry.skill_rating,
+                        mu=entry.mu,
+                        sigma=entry.sigma,
+                        tier=entry.tier,
+                        division=entry.division,
+                        source="psynet_bridge_manual",
+                    )
+                )
+                applied.append(f"PL{pid}={entry.skill_rating}")
+            if applied:
+                get_logger().info(
+                    "[MMRBridge] Sincronización manual completada (%s, cached=%s)",
+                    ", ".join(applied),
+                    result.cached,
+                )
+                print(
+                    f"[MMRBridge] Sincronización manual OK ({', '.join(applied)}, cached={result.cached})",
+                    flush=True,
+                )
+            self._overlay.set_sync_state("ok")
+            return
+
         if not self._game_active or self._simulate:
             return
         if result.reason == "startup":
@@ -969,6 +1065,8 @@ class TrackerController(QObject):
     def _on_bridge_fetch_failed(self, reason: str, message: str) -> None:
         get_logger().info("[MMRBridge] Fallback sin datos (%s): %s", reason, message)
         self._set_debug_issue("bridge", f"Bridge ({reason}): {message}")
+        if reason == "manual":
+            self._overlay.set_sync_state("error")
 
     def _on_player_name_detected(self, name: str) -> None:
         cleaned = name.strip()
@@ -1459,6 +1557,8 @@ class TrackerController(QObject):
         self._lobby_overlay.close()
         self._persist_config()
         self._db.close()
+        if self._telemetry_db is not None:
+            self._telemetry_db.close()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1623,26 +1723,34 @@ def main(argv: list[str] | None = None) -> int:
         save_config(config, args.config)
 
     db_path = args.db if args.db is not None else config.resolve_db_path()
+    telemetry_db_path = (
+        args.db.parent / "match_telemetry.db"
+        if args.db is not None
+        else config.resolve_telemetry_db_path()
+    )
     log_base = args.config.parent if args.config is not None else None
     setup_diagnostics(
         log_path=(log_base / "logs" / "rocketstats.log") if log_base is not None else None,
         console_echo=args.debug_log,
     )
     get_logger().info(
-        "[Startup] db=%s player=%s simulate=%s always_show=%s",
+        "[Startup] db=%s telemetry_db=%s player=%s simulate=%s always_show=%s",
         db_path,
+        telemetry_db_path,
         config.local_player_name,
         args.simulate,
         args.always_show,
     )
     print(f"[RocketStats] Base de datos SQLite: {db_path}", flush=True)
     db = TrackerDatabase(db_path)
+    telemetry_db = MatchTelemetryDatabase(telemetry_db_path)
 
     controller = TrackerController(
         app=app,
         config=config,
         config_path=args.config,
         db=db,
+        telemetry_db=telemetry_db,
         simulate=args.simulate,
         debug_log=args.debug_log,
         force_expanded=args.expanded,

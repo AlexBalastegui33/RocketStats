@@ -375,3 +375,51 @@ def test_f9_eye_button_toggles_hidden_state_without_widening(qapp: QApplication)
     overlay.set_locked(True)
     assert overlay.isVisible() is True
     overlay.close()
+
+
+def test_f8_sync_mmr_button_and_sparkline_division_headroom(qapp: QApplication) -> None:
+    del qapp
+    from src.rank_thresholds import compute_rank_progress
+    from src.ui.overlay_window import MmrSparklineWidget
+
+    overlay = OverlayWindow(ui_scale=1.0, locked=True, expanded=False, user_visible=True)
+    overlay.set_game_active(True)
+    overlay.update_snapshot(_sample_snapshot())
+    try:
+        # Playlist 2v2/3v3/1v1 buttons removed; replaced by manual Sync MMR button
+        assert not hasattr(overlay, "_playlist_buttons")
+        assert overlay._sync_mmr_btn is not None
+        assert overlay._effective_click_through() is True
+
+        # Expanding F8 disables click-through so the Sync MMR button is directly clickable
+        overlay.set_expanded(True)
+        assert overlay._effective_click_through() is False
+        assert overlay._sparkline.minimumHeight() >= 115
+
+        clicks: list[bool] = []
+        overlay.sync_mmr_requested.connect(lambda: clicks.append(True))
+        overlay._sync_mmr_btn.click()
+        assert clicks == [True]
+
+        # Visual sync state transitions
+        overlay.set_sync_state("syncing")
+        assert overlay._sync_mmr_btn.isEnabled() is False
+        overlay.set_sync_state("ok")
+        assert overlay._sync_mmr_btn.isEnabled() is True
+        assert "✓" in overlay._sync_mmr_btn.text()
+
+        # Collapsing F8 restores click-through in-game
+        overlay.set_expanded(False)
+        assert overlay._effective_click_through() is True
+
+        # Sparkline vertical bounds include headroom to next division up & previous division down
+        values = [1378, 1369, 1378, 1387]
+        lo_plot, hi_plot = MmrSparklineWidget.compute_y_bounds(values, 1378, 11)
+        hi_prog = compute_rank_progress(11, 1387)
+        lo_prog = compute_rank_progress(11, 1369)
+        assert hi_plot > 1387 + 15.0
+        assert lo_plot < 1369 - 15.0
+        assert hi_plot >= hi_prog.next_mmr
+        assert lo_plot <= lo_prog.prev_mmr
+    finally:
+        overlay.close()

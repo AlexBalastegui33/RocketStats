@@ -1,4 +1,4 @@
-# RocketStats (`v0.5.1`) — Rocket League Overlays & Desktop Analytics (EAC-Safe)
+# RocketStats (`v0.5.2`) — Rocket League Overlays & Desktop Analytics (EAC-Safe)
 
 Suite minimalista, ultraligera, **100 % portátil** y **100 % compatible con Easy Anti-Cheat (EAC)** para Windows que combina **3 overlays en tiempo real**, una **aplicación desktop de analítica histórica** y un **bridge privado de MMR en Go (`server-go/`)** para hacer seguimiento completo de tu MMR, rangos, sesiones, partidos y rivales/compañeros en Rocket League.
 
@@ -10,7 +10,7 @@ No necesitas instalar Python ni usar la terminal. Todos los archivos del program
 
 ### 1. Descarga el instalador
 Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
-- **[Descargar RocketStatsInstaller.exe (v0.5.1)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
+- **[Descargar RocketStatsInstaller.exe (v0.5.2)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
 
 ### 2. Instala en una carpeta portátil
 1. Ejecuta **`RocketStatsInstaller.exe`**.
@@ -27,9 +27,10 @@ Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
 > ├── src/                 ← Código Python editable (actualizable en ~1 s)
 > ├── assets/ranks/        ← 23 iconos oficiales de rangos y tabla de MMR (`thresholds.json`)
 > ├── _internal/           ← Runtime embebido (Python + PySide6)
-> ├── version.json         ← Versión instalada (`v0.5.1`)
+> ├── version.json         ← Versión instalada (`v0.5.2`)
 > ├── config.json          ← Se crea en el 1.er arranque (tu configuración y posiciones)
 > ├── data/tracker.db      ← Se crea en el 1.er arranque (tu histórico SQLite de MMR, partidos y H2H)
+> ├── data/match_telemetry.db ← Se crea al jugar (tus estadísticas propias, goles y eventos de partido)
 > └── logs/rocketstats.log ← Se crea en el 1.er arranque (logs de diagnóstico)
 > ```
 
@@ -58,14 +59,14 @@ Esto habilita el *flip model* moderno de DXGI en Windows 11, manteniendo una lat
 
 ---
 
-## Características (`v0.5.1`)
+## Características (`v0.5.2`)
 
 ### 1. Tres overlays independientes (EAC-Safe y Z-order inteligente)
 Todos los overlays comparten **control de Z-order inteligente**: se mantienen siempre por encima de Rocket League mientras juegas, pero **nunca tapan otras aplicaciones** (navegador, Discord, etc.) si cambias de ventana o haces Alt+Tab, y se ocultan al minimizar el juego.
 
 - **Overlay de Sesión y MMR (`src/ui/overlay_window.py`)**:
   - **Modo compacto (por defecto):** `[2v2] 1388 (+18)  •  5W - 3L  •  Racha: 3W` (más aviso `F10: restaurar` antes del 1.er partido si hay sesión anterior recuperable).
-  - **Modo expandido (`F8`):** Resumen de sesión con MVPs (`★`), selector de playlist (`2v2`, `3v3`, `1v1`), gráfica *sparkline* de MMR con tintado sutil por rango, historial reciente de partidos y pie opcional de depuración (**Bandeja → Configuración → Modo Debug**).
+  - **Modo expandido (`F8`):** Resumen de sesión con MVPs (`★`), botón **`↻ Sincronizar MMR`** para actualizar manualmente desde PsyNet, gráfica *sparkline* ampliada con tintado sutil por rango y margen vertical hacia la división superior e inferior, historial reciente de partidos y pie opcional de depuración (**Bandeja → Configuración → Modo Debug**).
   - **Seguimiento preciso y tolerante a abandonos:**
     - MMR estimado al instante (`≈`) tras acabar un partido, reemplazado automáticamente por el MMR exacto al llegar la confirmación de `Launch.log`, el bridge de PsyNet o el OCR opcional del marcador.
     - Detecta derrotas por abandono / *rage quit* (`MatchDestroyed`), reintenta automáticamente contra el bridge cada **2 minutos** si un partido queda pendiente y reparte de forma realista lotes mixtos (`W + L`) manteniendo la suma exacta de MMR.
@@ -94,10 +95,10 @@ Accesible desde la bandeja del sistema (**Abrir panel de estadísticas**) o ejec
   - Tabla ordenada por número de veces cruzado con columnas **H2H Rival** y **H2H Comp.**.
   - Panel derecho de detalle con el nombre actual, nicknames previos, récords H2H separados (**Como rival** y **Como compañero**) e historial cronológico de partidos contra/con ese jugador.
 
-### 3. Persistencia local SQLite (`data/tracker.db`)
-Toda tu información se guarda localmente en SQLite:
-- `sessions`, `session_playlists`, `matches` (incluyendo `is_mvp` y `match_guid`) y `mmr_history`.
-- `players` (identificados por `player_id`, actualizando siempre `last_nickname` y guardando `previous_nicknames`) y `player_encounters` (relación `teammate`/`opponent`, playlist, resultado `W`/`L` y marcador).
+### 3. Persistencia local SQLite (`data/tracker.db` y `data/match_telemetry.db`)
+Toda tu información se guarda localmente en SQLite (protegida automáticamente dentro de `data/`):
+- `data/tracker.db`: tablas `sessions`, `session_playlists`, `matches` (incluyendo `is_mvp` y `match_guid`), `mmr_history`, `players` (actualizando siempre `last_nickname` y guardando `previous_nicknames`) y `player_encounters` (relación `teammate`/`opponent`, playlist, resultado `W`/`L` y marcador).
+- `data/match_telemetry.db`: base de datos independiente enlazada por `match_guid` que guarda **únicamente tus estadísticas propias** por partido (`match_details`: mapa, prórroga, duración, `score`, `goals`, `assists`, `saves`, `shots`, `demos`, `touches`, `car_touches` y `loadout_json`; `match_goals`: línea temporal de goles; y `match_events`: eventos personales de `TAStatsAPI`).
 
 ### 4. Modo residente en reposo y sesiones inteligentes
 - **~0 % CPU sin juego:** Mientras Rocket League está cerrado permanece en la bandeja del sistema sin hilos de captura, sin polling de disco ni atajos globales ocupados.

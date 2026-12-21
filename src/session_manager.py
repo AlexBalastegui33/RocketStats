@@ -831,6 +831,7 @@ class SessionManager:
             if self._auto_detect_playlist and event.source not in (
                 "launch_log_seed",
                 "psynet_bridge_init",
+                "psynet_bridge_manual",
             ):
                 self._active_playlist_id = pid
 
