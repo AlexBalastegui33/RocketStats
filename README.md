@@ -1,4 +1,4 @@
-# RocketStats (`v0.5.2`) — Rocket League Overlays & Desktop Analytics (EAC-Safe)
+# RocketStats (`v0.5.3`) — Rocket League Overlays & Desktop Analytics (EAC-Safe)
 
 Suite minimalista, ultraligera, **100 % portátil** y **100 % compatible con Easy Anti-Cheat (EAC)** para Windows que combina **3 overlays en tiempo real**, una **aplicación desktop de analítica histórica** y un **bridge privado de MMR en Go (`server-go/`)** para hacer seguimiento completo de tu MMR, rangos, sesiones, partidos y rivales/compañeros en Rocket League.
 
@@ -10,14 +10,14 @@ No necesitas instalar Python ni usar la terminal. Todos los archivos del program
 
 ### 1. Descarga el instalador
 Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
-- **[Descargar RocketStatsInstaller.exe (v0.5.2)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
+- **[Descargar RocketStatsInstaller.exe (v0.5.3)](https://github.com/AlexBalastegui33/RocketStats/releases/latest/download/RocketStatsInstaller.exe)** *(o desde la pestaña [Releases](https://github.com/AlexBalastegui33/RocketStats/releases))*.
 
 ### 2. Instala en una carpeta portátil
 1. Ejecuta **`RocketStatsInstaller.exe`**.
    - *Nota de Windows SmartScreen:* Al ser una aplicación independiente sin firma comercial de código, Windows puede mostrar *"Windows protegió su PC"*. Pulsa **Más información → Ejecutar de todas formas**.
 2. Elige la carpeta base donde quieras instalarlo (por ejemplo `Documentos` o `Escritorio`):
    - El instalador creará automáticamente una subcarpeta **`RocketStats\`** dentro de la ubicación elegida (salvo que la carpeta seleccionada ya se llame `RocketStats`, en cuyo caso instala/actualiza directamente ahí).
-3. Pulsa **Instalar ahora**. El instalador descargará el paquete portátil y preparará todo automáticamente.
+3. Pulsa **Instalar ahora**. El instalador descargará el paquete portátil, creará el acceso directo en el **Menú Inicio de Windows** (para encontrar **`RocketStats`** al pulsar la tecla de Windows) y preparará todo automáticamente.
 4. Al terminar, marca **Abrir RocketStats ahora** (o ejecuta `RocketStats.exe` dentro de esa carpeta).
 
 > **Estructura portátil:**
@@ -27,7 +27,7 @@ Descarga **`RocketStatsInstaller.exe`** desde la última Release de GitHub:
 > ├── src/                 ← Código Python editable (actualizable en ~1 s)
 > ├── assets/ranks/        ← 23 iconos oficiales de rangos y tabla de MMR (`thresholds.json`)
 > ├── _internal/           ← Runtime embebido (Python + PySide6)
-> ├── version.json         ← Versión instalada (`v0.5.2`)
+> ├── version.json         ← Versión instalada (`v0.5.3`)
 > ├── config.json          ← Se crea en el 1.er arranque (tu configuración y posiciones)
 > ├── data/tracker.db      ← Se crea en el 1.er arranque (tu histórico SQLite de MMR, partidos y H2H)
 > ├── data/match_telemetry.db ← Se crea al jugar (tus estadísticas propias, goles y eventos de partido)
@@ -59,7 +59,7 @@ Esto habilita el *flip model* moderno de DXGI en Windows 11, manteniendo una lat
 
 ---
 
-## Características (`v0.5.2`)
+## Características (`v0.5.3`)
 
 ### 1. Tres overlays independientes (EAC-Safe y Z-order inteligente)
 Todos los overlays comparten **control de Z-order inteligente**: se mantienen siempre por encima de Rocket League mientras juegas, pero **nunca tapan otras aplicaciones** (navegador, Discord, etc.) si cambias de ventana o haces Alt+Tab, y se ocultan al minimizar el juego.
@@ -73,12 +73,12 @@ Todos los overlays comparten **control de Z-order inteligente**: se mantienen si
 - **Overlay vertical de Rango y División (`src/ui/rank_viewer_window.py`)**:
   - Muestra MMR actual, rango/división, barra vertical de progreso y puntos exactos para subir (`+X`) o bajar (`-X`) usando los 23 iconos oficiales y las tablas de Rocket League Tracker (`assets/ranks/thresholds.json`).
   - Redimensionado independiente estilo Word en **`F9`** (ancho para escala de iconos/fuente, alto para longitud de la barra, esquinas para ambos) con ajuste al ras del borde de pantalla (0 px).
-  - Reglas de visibilidad configurables desde **`F9`**: **Buscando**, **Fin** de partida o **Siempre**, desapareciendo automáticamente al salir al menú principal.
-- **Overlay pre-kickoff de Rivales y Compañeros (`src/ui/lobby_history_window.py`)**:
+  - Reglas de visibilidad configurables desde **`F9`**: **Buscando**, **Fin** de partida o **Siempre**, con **fade-in/fade-out rápido** (160 ms / 200 ms) al aparecer o salir al menú principal.
+- **Overlay de Rivales y Compañeros / Recent Players (`src/ui/lobby_history_window.py`)**:
   - Aparece al comenzar cada partido separado en **TU EQUIPO** (oculto en 1v1) y **RIVALES**.
   - Muestra exclusivamente el historial relevante al rol actual de cada jugador (`Nx · W-L (%)` y último marcador, o `Nuevo` si es la primera vez).
-  - Desaparece automáticamente con un **fade-out suave (450 ms)** al terminar la cuenta atrás hacia el kickoff.
-  - Configurable desde **`F9`**: posición, escala, botón del ojo y casilla **"Solo si conozco a alguien del lobby"**.
+  - Desaparece automáticamente con un **fade-out rápido (200 ms)** al terminar la cuenta atrás hacia el kickoff, y también puede mostrarse en mitad del partido **manteniendo pulsado un botón configurable** (teclado o mando, tiempo mínimo visible de 0,3 s con fade-in/fade-out).
+  - Configurable desde **`F9`** (posición, escala, botón del ojo y *"Solo si conozco a alguien del lobby"*) y desde la pestaña **Configuración** de la app desktop.
 - **Control total en `F9`:** Desbloquea los 3 overlays a la vez para moverlos, escalarlos y activar/ocultar cada uno individualmente con el **botón del ojo**.
 
 ### 2. Aplicación Desktop de Estadísticas (`src/ui/dashboard_window.py`)
@@ -94,6 +94,8 @@ Accesible desde la bandeja del sistema (**Abrir panel de estadísticas**) o ejec
   - Buscador (por nickname actual, nicknames anteriores o ID) y filtros por rol (**Todos / Rivales / Compañeros**) y modo (**Todas / 2v2 / 3v3 / 1v1**).
   - Tabla ordenada por número de veces cruzado con columnas **H2H Rival** y **H2H Comp.**.
   - Panel derecho de detalle con el nombre actual, nicknames previos, récords H2H separados (**Como rival** y **Como compañero**) e historial cronológico de partidos contra/con ese jugador.
+- **Configuración**:
+  - Apartado extensible en la parte inferior del menú lateral para ajustar controles y preferencias (actualmente el botón para mostrar el overlay de rivales y compañeros al mantenerlo pulsado, compatible con teclado, ratón y mandos de Xbox/PlayStation).
 
 ### 3. Persistencia local SQLite (`data/tracker.db` y `data/match_telemetry.db`)
 Toda tu información se guarda localmente en SQLite (protegida automáticamente dentro de `data/`):

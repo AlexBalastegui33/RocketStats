@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import lru_cache
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -499,6 +499,8 @@ class RankViewerWindow(QWidget):
 
     SCALE_STEP = 0.05
     HIDDEN_EDIT_OPACITY = 0.45
+    FADE_IN_DURATION_MS = 160
+    FADE_OUT_DURATION_MS = 200
 
     def __init__(
         self,
@@ -544,6 +546,12 @@ class RankViewerWindow(QWidget):
         self._wheel_save_timer.setSingleShot(True)
         self._wheel_save_timer.setInterval(250)
         self._wheel_save_timer.timeout.connect(lambda: self.scale_changed.emit(self._scale))
+
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(self.FADE_OUT_DURATION_MS)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_anim.finished.connect(self._on_fade_finished)
+        self._fading_out = False
 
         self._setup_window_flags()
         self._build_ui()
@@ -721,14 +729,14 @@ class RankViewerWindow(QWidget):
         if self._is_searching == new_val:
             return
         self._is_searching = new_val
-        self._apply_visibility()
+        self._apply_visibility(animate=True)
 
     def set_post_match(self, post_match: bool) -> None:
         new_val = bool(post_match)
         if self._is_post_match == new_val:
             return
         self._is_post_match = new_val
-        self._apply_visibility()
+        self._apply_visibility(animate=True)
 
     def set_simulate_mode(self, enabled: bool) -> None:
         self._simulate_mode = bool(enabled)
@@ -821,7 +829,7 @@ class RankViewerWindow(QWidget):
             is_estimated=is_estimated,
             playlist_label=pl.short_name,
         )
-        self._apply_visibility()
+        self._apply_visibility(animate=True)
 
     def _refresh_visual_mode(self, *, clamp_screen: bool = True) -> None:
         s = self._scale
@@ -924,9 +932,10 @@ class RankViewerWindow(QWidget):
         )
 
         self._unlock_frame.setVisible(not self._locked)
-        self.setWindowOpacity(
-            self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
-        )
+        if not self._fading_out and self._fade_anim.state() != QPropertyAnimation.State.Running:
+            self.setWindowOpacity(
+                self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
+            )
         if self._locked:
             self.setCursor(Qt.CursorShape.ArrowCursor)
         self._root_layout.activate()
@@ -953,19 +962,75 @@ class RankViewerWindow(QWidget):
             return True
         return False
 
-    def _apply_visibility(self) -> None:
+    def _start_fade_in(self) -> None:
+        self._fading_out = False
+        self._fade_anim.stop()
+        was_visible = self.isVisible()
+        if not was_visible:
+            self.setWindowOpacity(0.0)
+            self.show()
+            _apply_win32_click_through(int(self.winId()), True)
+            if self._on_shown_callback is not None:
+                self._on_shown_callback()
+        else:
+            _apply_win32_click_through(int(self.winId()), True)
+        cur_op = self.windowOpacity()
+        if cur_op >= 0.99:
+            self.setWindowOpacity(1.0)
+            return
+        self._fade_anim.setDuration(self.FADE_IN_DURATION_MS)
+        self._fade_anim.setStartValue(cur_op)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.start()
+
+    def _start_fade_out(self) -> None:
+        if not self.isVisible() or self._fading_out:
+            return
+        self._fading_out = True
+        self._fade_anim.stop()
+        self._fade_anim.setDuration(self.FADE_OUT_DURATION_MS)
+        self._fade_anim.setStartValue(self.windowOpacity())
+        self._fade_anim.setEndValue(0.0)
+        self._fade_anim.start()
+
+    def _cancel_fade(self) -> None:
+        if self._fading_out or self._fade_anim.state() == QPropertyAnimation.State.Running:
+            self._fade_anim.stop()
+        self._fading_out = False
+        self.setWindowOpacity(
+            self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
+        )
+
+    def _on_fade_finished(self) -> None:
+        was_fading = self._fading_out
+        self._fading_out = False
+        if was_fading and self._locked and not self._should_show_when_locked():
+            self.hide()
+            self.setWindowOpacity(1.0)
+
+    def _apply_visibility(self, *, animate: bool = False) -> None:
         if not self._locked:
             # Always visible in F9 edit mode so the user can reposition/resize/toggle rules.
+            self._cancel_fade()
             if not self.isVisible():
                 self.show()
             _apply_win32_click_through(int(self.winId()), False)
             return
 
         if not self._should_show_when_locked():
-            if self.isVisible():
-                self.hide()
+            if animate and self.isVisible() and self._game_active and not self._game_minimized:
+                self._start_fade_out()
+            else:
+                self._cancel_fade()
+                if self.isVisible():
+                    self.hide()
             return
 
+        if animate:
+            self._start_fade_in()
+            return
+
+        self._cancel_fade()
         was_visible = self.isVisible()
         if not was_visible:
             self.show()

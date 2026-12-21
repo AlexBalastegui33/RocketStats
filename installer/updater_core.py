@@ -449,3 +449,52 @@ def apply_zip_update(
         shutil.rmtree(staging_dir, ignore_errors=True)
 
     return install_dir
+
+
+def ensure_start_menu_shortcut(target_exe: Path) -> bool:
+    """Create/update Start Menu Programs shortcut so Windows Search finds RocketStats."""
+    if sys.platform != "win32":
+        return False
+    exe = target_exe.resolve()
+    if not exe.is_file():
+        return False
+    appdata = os.environ.get("APPDATA")
+    base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+    lnk_path = base / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "RocketStats.lnk"
+    ico = exe.parent / "assets" / "rocketstats.ico"
+    icon_loc = str(ico) if ico.is_file() else f"{exe},0"
+
+    def _q(val: str) -> str:
+        return "'" + val.replace("'", "''") + "'"
+
+    script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut({_q(str(lnk_path))}); "
+        f"$sc.TargetPath = {_q(str(exe))}; "
+        f"$sc.WorkingDirectory = {_q(str(exe.parent))}; "
+        f"$sc.IconLocation = {_q(icon_loc)}; "
+        "$sc.Description = 'RocketStats — Rocket League Overlays & Desktop Analytics'; "
+        "$sc.Save();"
+    )
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        lnk_path.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+            creationflags=creation_flags,
+            check=False,
+        )
+        return proc.returncode == 0 and lnk_path.is_file()
+    except (OSError, subprocess.SubprocessError):
+        return False

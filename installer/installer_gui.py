@@ -22,6 +22,7 @@ from installer.updater_core import (
     choose_update_plan,
     default_portable_install_dir,
     download_release_asset,
+    ensure_start_menu_shortcut,
     fetch_latest_release,
     read_installed_info,
     resolve_install_dir,
@@ -645,6 +646,7 @@ class RocketStatsInstallerApp:
                     release_tag=release.tag_name,
                     runtime_version=release.runtime_version,
                 )
+                ensure_start_menu_shortcut(install_dir / "RocketStats.exe")
                 # Keep a local copy of this installer inside the portable folder so future
                 # one-click auto-updates from RocketStats.exe always find it locally.
                 if getattr(sys, "frozen", False):

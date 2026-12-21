@@ -102,6 +102,7 @@ class AppConfig:
     lobby_overlay_scale: float = 1.0
     overlay_lobby_visible: bool = True
     lobby_only_if_known: bool = False
+    lobby_hold_binding: str = ""
     auto_hide_in_match: bool = False
     default_playlist_id: int = DEFAULT_PLAYLIST_ID
     auto_detect_playlist: bool = True

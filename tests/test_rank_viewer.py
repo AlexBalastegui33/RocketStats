@@ -210,20 +210,28 @@ def test_rank_viewer_visibility_rules_searching_and_post_match(qapp: QApplicatio
     win.set_game_active(True)
     assert win.isVisible() is False
 
-    # Searching starts -> overlay appears
+    # Searching starts -> overlay fades in
     win.set_searching(True)
     assert win.isVisible() is True
+    assert win._fading_out is False
 
-    # Search cancelled / match starts -> overlay hides
+    # Search cancelled / match starts -> overlay starts snappy fade-out and hides on finish
     win.set_searching(False)
+    assert win._fading_out is True
+    win._fade_anim.stop()
+    win._on_fade_finished()
     assert win.isVisible() is False
 
-    # Post-match -> overlay appears
+    # Post-match -> overlay fades in
     win.set_post_match(True)
     assert win.isVisible() is True
+    assert win._fading_out is False
 
-    # Leave post-match -> overlay hides
+    # Leave post-match -> overlay starts snappy fade-out and hides on finish
     win.set_post_match(False)
+    assert win._fading_out is True
+    win._fade_anim.stop()
+    win._on_fade_finished()
     assert win.isVisible() is False
 
     # F9 unlock -> ALWAYS visible so checkboxes can be toggled

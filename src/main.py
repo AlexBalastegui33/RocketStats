@@ -31,6 +31,7 @@ from src.config import (
     clamp_ui_scale,
     default_app_data_dir,
     ensure_stats_api_ini,
+    is_frozen_app,
     is_stats_api_enabled,
     load_config,
     save_config,
@@ -53,7 +54,9 @@ from src.session_manager import SessionManager
 from src.telemetry_database import MatchTelemetryDatabase
 from src.system.autostart import is_autostart_enabled, set_autostart
 from src.system.game_watcher import GamePresenceWatcher
+from src.system.input_binding import HoldButtonWatcher
 from src.system.single_instance import SingleInstanceLock
+from src.system.start_menu import ensure_start_menu_shortcut
 from src.system.update_checker import (
     UpdateCheckResult,
     check_for_updates,
@@ -184,6 +187,12 @@ class TrackerController(QObject):
         )
 
         self._hotkeys = GlobalHotkeyManager(self)
+        self._lobby_hold_watcher = HoldButtonWatcher(
+            binding=config.lobby_hold_binding,
+            require_foreground=not simulate,
+            parent=self,
+        )
+        self._lobby_hold_watcher.pressed_changed.connect(self._lobby_overlay.set_hold_showing)
         self._scoreboard_ocr = ScoreboardOcrWorker(self)
         self._scoreboard_ocr.ocr_completed.connect(self._on_scoreboard_ocr_completed)
         self._scoreboard_ocr.menu_detected.connect(self._on_ocr_menu_detected)
@@ -361,6 +370,7 @@ class TrackerController(QObject):
         # Release global hotkeys while Rocket League is closed so F8/F9/F10 stay free
         # for PyCharm and other desktop apps.
         self._zorder_controller.stop()
+        self._lobby_hold_watcher.stop()
         self._unregister_hotkeys()
         self._stop_collectors()
         self._session.on_game_closed()
@@ -371,6 +381,7 @@ class TrackerController(QObject):
         self._rank_overlay.set_post_match(False)
         self._rank_overlay.set_game_minimized(False)
         self._rank_overlay.set_game_active(False)
+        self._lobby_hold_watcher.set_active(False)
         self._lobby_overlay.clear_lobby()
         self._lobby_overlay.set_game_minimized(False)
         self._lobby_overlay.set_game_active(False)
@@ -538,6 +549,7 @@ class TrackerController(QObject):
 
     def _handle_menu_entered(self) -> None:
         self._rank_overlay.set_post_match(False)
+        self._lobby_hold_watcher.set_active(False)
         self._lobby_overlay.clear_lobby()
 
     def _handle_lobby_roster_updated(self, event: LobbyRosterEvent) -> None:
@@ -570,6 +582,7 @@ class TrackerController(QObject):
             teammates=teammates,
             opponents=opponents,
         )
+        self._lobby_hold_watcher.set_active(True)
 
     def _handle_kickoff_started(self, match_guid: str) -> None:
         """Fade out the pre-kickoff lobby overlay once the countdown finishes."""
@@ -604,6 +617,7 @@ class TrackerController(QObject):
     def _handle_match_destroyed(self, match_guid: str) -> None:
         """Triggered instantaneously by TAStatsAPI when leaving a match/post-game lobby."""
         self._rank_overlay.set_post_match(False)
+        self._lobby_hold_watcher.set_active(False)
         self._lobby_overlay.clear_lobby()
         clean_guid = match_guid.strip()
         if not clean_guid:
@@ -1195,9 +1209,14 @@ class TrackerController(QObject):
                 self._db,
                 initial_playlist_id=initial_pid,
                 player_name=self._config.local_player_name,
+                lobby_hold_binding=self._config.lobby_hold_binding,
+            )
+            self._dashboard.lobby_hold_binding_changed.connect(
+                self._on_lobby_hold_binding_changed
             )
         else:
             self._dashboard.set_player_name(self._config.local_player_name)
+            self._dashboard.set_lobby_hold_binding(self._config.lobby_hold_binding)
             self._dashboard.refresh_data()
         self._dashboard.showNormal()
         self._dashboard.raise_()
@@ -1362,6 +1381,13 @@ class TrackerController(QObject):
     def _on_lobby_only_if_known_changed(self, only_if_known: bool) -> None:
         self._config.lobby_only_if_known = only_if_known
         self._persist_config()
+
+    def _on_lobby_hold_binding_changed(self, binding: str) -> None:
+        cleaned = binding.strip()
+        self._config.lobby_hold_binding = cleaned
+        self._lobby_hold_watcher.set_binding(cleaned)
+        self._persist_config()
+        get_logger().info("[Controller] Botón hold de overlay lobby actualizado: %s", cleaned or "(sin asignar)")
 
     def _on_auto_playlist_selected(self) -> None:
         self._config.auto_detect_playlist = True
@@ -1542,6 +1568,7 @@ class TrackerController(QObject):
         if self._game_watcher is not None:
             self._game_watcher.stop()
 
+        self._lobby_hold_watcher.stop()
         self._unregister_hotkeys()
         self._stop_collectors()
         if self._game_active:
@@ -1742,6 +1769,9 @@ def main(argv: list[str] | None = None) -> int:
         args.always_show,
     )
     print(f"[RocketStats] Base de datos SQLite: {db_path}", flush=True)
+    if is_frozen_app() and not args.simulate:
+        threading.Thread(target=ensure_start_menu_shortcut, daemon=True).start()
+
     db = TrackerDatabase(db_path)
     telemetry_db = MatchTelemetryDatabase(telemetry_db_path)
 

@@ -14,12 +14,13 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QFont,
     QIcon,
+    QKeyEvent,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -69,6 +70,11 @@ from src.rank_thresholds import (
     rank_tint_rgb,
     resolve_rank_icon_path,
     tier_name,
+)
+from src.system.input_binding import (
+    detect_pressed_gamepad_binding,
+    format_binding_label,
+    qt_key_to_vk,
 )
 from src.system.update_checker import get_installed_version
 from src.ui.tray import create_tray_icon
@@ -1389,8 +1395,230 @@ class PlayersH2HWidget(QWidget):
         self._enc_table.setItem(row_idx, 4, score_item)
 
 
+class SettingsPageWidget(QWidget):
+    """Extensible desktop Configuración page (currently Recent Players hold-to-show binding)."""
+
+    lobby_hold_binding_changed = Signal(str)
+
+    def __init__(self, *, lobby_hold_binding: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._binding: str = lobby_hold_binding.strip()
+        self._capturing: bool = False
+        self._installed_filter_target: QObject | None = None
+
+        self._gamepad_poll_timer = QTimer(self)
+        self._gamepad_poll_timer.setInterval(35)
+        self._gamepad_poll_timer.timeout.connect(self._poll_gamepad_capture)
+
+        self._build_ui()
+        self._refresh_binding_display()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+
+        # Page header
+        hdr_box = QVBoxLayout()
+        hdr_box.setSpacing(2)
+        title = QLabel("Configuración", self)
+        title.setObjectName("settingsPageTitle")
+        hdr_box.addWidget(title)
+        sub = QLabel(
+            "Ajusta los controles y preferencias de los overlays. Se guardan automáticamente.",
+            self,
+        )
+        sub.setObjectName("mutedCaption")
+        hdr_box.addWidget(sub)
+        root.addLayout(hdr_box)
+
+        # Card 1: Overlay de Rivales y Compañeros (Recent Players)
+        lobby_card = QFrame(self)
+        lobby_card.setObjectName("dashCard")
+        card_v = QVBoxLayout(lobby_card)
+        card_v.setContentsMargins(18, 16, 18, 16)
+        card_v.setSpacing(12)
+
+        sec_eyebrow = QLabel("OVERLAY DE RIVALES Y COMPAÑEROS (RECENT PLAYERS)", lobby_card)
+        sec_eyebrow.setObjectName("cardEyebrow")
+        card_v.addWidget(sec_eyebrow)
+
+        row = QHBoxLayout()
+        row.setSpacing(14)
+
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        lbl_title = QLabel("Mostrar overlay al mantener pulsado", lobby_card)
+        lbl_title.setObjectName("sectionTitle")
+        left.addWidget(lbl_title)
+        lbl_desc = QLabel(
+            "Mientras mantengas pulsada esta tecla o botón del mando durante un partido, "
+            "se mostrará el historial del lobby actual.",
+            lobby_card,
+        )
+        lbl_desc.setObjectName("mutedCaption")
+        lbl_desc.setWordWrap(True)
+        left.addWidget(lbl_desc)
+        row.addLayout(left, 1)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+
+        self._binding_pill = QLabel("Sin asignar", lobby_card)
+        self._binding_pill.setObjectName("bindingPill")
+        self._binding_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._binding_pill.setMinimumWidth(156)
+        self._binding_pill.setFixedHeight(32)
+        controls.addWidget(self._binding_pill)
+
+        self._assign_btn = QPushButton("Asignar botón", lobby_card)
+        self._assign_btn.setObjectName("primaryActionBtn")
+        self._assign_btn.setFixedHeight(32)
+        self._assign_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._assign_btn.clicked.connect(self._toggle_capture)
+        controls.addWidget(self._assign_btn)
+
+        self._clear_btn = QPushButton("Quitar", lobby_card)
+        self._clear_btn.setObjectName("ghostBtn")
+        self._clear_btn.setFixedHeight(32)
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.clicked.connect(self._clear_binding)
+        controls.addWidget(self._clear_btn)
+
+        row.addLayout(controls, 0)
+        card_v.addLayout(row)
+
+        # Helpful recommendation note
+        note_box = QFrame(lobby_card)
+        note_box.setObjectName("settingsHintBox")
+        note_lay = QHBoxLayout(note_box)
+        note_lay.setContentsMargins(12, 9, 12, 9)
+        note_lbl = QLabel(
+            "Recomendación: asigna el mismo botón que utilizas para abrir el marcador dentro "
+            "del partido (teclado o mando). Así verás el overlay de rivales y compañeros "
+            "justo cada vez que consultes el marcador.",
+            note_box,
+        )
+        note_lbl.setObjectName("settingsHintText")
+        note_lbl.setWordWrap(True)
+        note_lay.addWidget(note_lbl)
+        card_v.addWidget(note_box)
+
+        root.addWidget(lobby_card)
+        root.addStretch(1)
+
+    @property
+    def binding(self) -> str:
+        return self._binding
+
+    @property
+    def is_capturing(self) -> bool:
+        return self._capturing
+
+    def set_binding(self, binding: str, *, emit: bool = False) -> None:
+        cleaned = binding.strip()
+        changed = cleaned != self._binding
+        self._binding = cleaned
+        self._refresh_binding_display()
+        if emit and changed:
+            self.lobby_hold_binding_changed.emit(self._binding)
+
+    def _refresh_binding_display(self) -> None:
+        if self._capturing:
+            self._binding_pill.setText("Pulsa tecla o mando...")
+            self._binding_pill.setProperty("capturing", True)
+            self._assign_btn.setText("Cancelar (Esc)")
+            self._clear_btn.setEnabled(False)
+        else:
+            self._binding_pill.setText(format_binding_label(self._binding))
+            self._binding_pill.setProperty("capturing", False)
+            self._assign_btn.setText("Asignar botón")
+            self._clear_btn.setEnabled(bool(self._binding))
+        self._binding_pill.style().unpolish(self._binding_pill)
+        self._binding_pill.style().polish(self._binding_pill)
+
+    def _toggle_capture(self) -> None:
+        if self._capturing:
+            self.cancel_capture()
+        else:
+            self.start_capture()
+
+    def start_capture(self) -> None:
+        if self._capturing:
+            return
+        self._capturing = True
+        target = self.window()
+        if target is not None:
+            target.installEventFilter(self)
+            self._installed_filter_target = target
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._gamepad_poll_timer.start()
+        self._refresh_binding_display()
+
+    def cancel_capture(self) -> None:
+        if not self._capturing:
+            return
+        self._capturing = False
+        self._gamepad_poll_timer.stop()
+        if self._installed_filter_target is not None:
+            self._installed_filter_target.removeEventFilter(self._installed_filter_target and self)
+            self._installed_filter_target = None
+        self._refresh_binding_display()
+
+    def _finish_capture(self, binding: str) -> None:
+        self.cancel_capture()
+        self.set_binding(binding, emit=True)
+
+    def _clear_binding(self) -> None:
+        self.cancel_capture()
+        self.set_binding("", emit=True)
+
+    def _poll_gamepad_capture(self) -> None:
+        if not self._capturing:
+            self._gamepad_poll_timer.stop()
+            return
+        detected = detect_pressed_gamepad_binding()
+        if detected is not None:
+            self._finish_capture(detected)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if not self._capturing:
+            return super().eventFilter(watched, event)
+
+        if event.type() == QEvent.Type.KeyPress:
+            key_evt = event
+            assert isinstance(key_evt, QKeyEvent)
+            if key_evt.isAutoRepeat():
+                return True
+            if key_evt.key() == Qt.Key.Key_Escape:
+                self.cancel_capture()
+                return True
+            vk = qt_key_to_vk(int(key_evt.key()), int(key_evt.nativeVirtualKey()))
+            if vk is not None:
+                self._finish_capture(f"key:{vk}")
+                return True
+            return True
+
+        if event.type() == QEvent.Type.MouseButtonPress:
+            mouse_evt = event
+            assert isinstance(mouse_evt, QMouseEvent)
+            btn = mouse_evt.button()
+            mouse_vk_map = {
+                Qt.MouseButton.MiddleButton: 0x04,
+                Qt.MouseButton.XButton1: 0x05,
+                Qt.MouseButton.XButton2: 0x06,
+            }
+            if btn in mouse_vk_map:
+                self._finish_capture(f"key:{mouse_vk_map[btn]}")
+                return True
+
+        return super().eventFilter(watched, event)
+
+
 class DashboardWindow(QMainWindow):
     """Minimalist dark desktop analytics window for RocketStats."""
+
+    lobby_hold_binding_changed = Signal(str)
 
     def __init__(
         self,
@@ -1398,12 +1626,14 @@ class DashboardWindow(QMainWindow):
         *,
         initial_playlist_id: int = 11,
         player_name: str = "",
+        lobby_hold_binding: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._db = db
         self._playlist_id = initial_playlist_id
         self._player_name = player_name.strip()
+        self._lobby_hold_binding = lobby_hold_binding.strip()
         self._range_days: int | None = 30
         self._selected_day: date | None = None
         self._dataset: DashboardDataset | None = None
@@ -1472,6 +1702,21 @@ class DashboardWindow(QMainWindow):
 
         side_v.addStretch(1)
 
+        side_div = QFrame(self._sidebar)
+        side_div.setObjectName("sideDivider")
+        side_div.setFixedHeight(1)
+        side_v.addWidget(side_div)
+        side_v.addSpacing(4)
+
+        cfg_btn = QPushButton("Configuración", self._sidebar)
+        cfg_btn.setObjectName("sideNavBtn")
+        cfg_btn.setCheckable(True)
+        cfg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cfg_btn.clicked.connect(lambda _c=False: self.select_page(2))
+        side_v.addWidget(cfg_btn)
+        self._nav_buttons[2] = cfg_btn
+
+        side_v.addSpacing(4)
         side_foot = QLabel("Más herramientas\npróximamente", self._sidebar)
         side_foot.setObjectName("mutedCaption")
         side_foot.setWordWrap(True)
@@ -1751,6 +1996,16 @@ class DashboardWindow(QMainWindow):
         # Page 1: Rivales y Compañeros (H2H analytics)
         self._players_page = PlayersH2HWidget(self._db, self._pages)
         self._pages.addWidget(self._players_page)
+
+        # Page 2: Configuración
+        self._settings_page = SettingsPageWidget(
+            lobby_hold_binding=self._lobby_hold_binding,
+            parent=self._pages,
+        )
+        self._settings_page.lobby_hold_binding_changed.connect(
+            self._on_lobby_hold_binding_changed
+        )
+        self._pages.addWidget(self._settings_page)
         self._pages.setCurrentIndex(0)
 
     def _apply_styles(self) -> None:
@@ -1764,6 +2019,54 @@ class DashboardWindow(QMainWindow):
             QFrame#dashSidebar {{
                 background-color: #0E131B;
                 border-right: 1px solid {BORDER_SUBTLE};
+            }}
+            QFrame#sideDivider {{
+                background-color: {BORDER_SUBTLE};
+                border: none;
+            }}
+            QLabel#settingsPageTitle {{
+                font-size: 13pt;
+                font-weight: 700;
+                color: {TEXT_PRIMARY};
+            }}
+            QLabel#bindingPill {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_STRONG};
+                border-radius: 7px;
+                padding: 0px 12px;
+                font-family: "Cascadia Mono";
+                font-size: 8.6pt;
+                font-weight: 600;
+            }}
+            QLabel#bindingPill[capturing="true"] {{
+                background-color: rgba(96, 165, 250, 0.16);
+                color: {ACCENT_BLUE};
+                border: 1px solid rgba(96, 165, 250, 0.65);
+            }}
+            QPushButton#primaryActionBtn {{
+                background-color: rgba(96, 165, 250, 0.16);
+                color: {ACCENT_BLUE};
+                border: 1px solid rgba(96, 165, 250, 0.45);
+                border-radius: 7px;
+                padding: 0px 14px;
+                font-size: 8.6pt;
+                font-weight: 600;
+            }}
+            QPushButton#primaryActionBtn:hover {{
+                background-color: rgba(96, 165, 250, 0.26);
+                color: {TEXT_PRIMARY};
+                border-color: rgba(96, 165, 250, 0.75);
+            }}
+            QFrame#settingsHintBox {{
+                background-color: rgba(96, 165, 250, 0.06);
+                border: 1px solid rgba(96, 165, 250, 0.18);
+                border-left: 3px solid {ACCENT_BLUE};
+                border-radius: 7px;
+            }}
+            QLabel#settingsHintText {{
+                font-size: 8.5pt;
+                color: {TEXT_SECONDARY};
             }}
             QPushButton#menuToggleBtn {{
                 background-color: {BG_CARD};
@@ -2107,12 +2410,23 @@ class DashboardWindow(QMainWindow):
     def select_page(self, page_index: int) -> None:
         if page_index not in self._nav_buttons:
             return
+        if self._active_page == 2 and page_index != 2:
+            self._settings_page.cancel_capture()
         self._active_page = page_index
         self._pages.setCurrentIndex(page_index)
         self._pl_bar.setVisible(page_index == 0)
+        self._refresh_btn.setVisible(page_index in (0, 1))
         self._sync_tab_checks()
         if page_index == 1:
             self._players_page.refresh_data()
+
+    def set_lobby_hold_binding(self, binding: str) -> None:
+        self._lobby_hold_binding = binding.strip()
+        self._settings_page.set_binding(self._lobby_hold_binding, emit=False)
+
+    def _on_lobby_hold_binding_changed(self, binding: str) -> None:
+        self._lobby_hold_binding = binding.strip()
+        self.lobby_hold_binding_changed.emit(self._lobby_hold_binding)
 
     def set_player_name(self, name: str) -> None:
         cleaned = name.strip()
@@ -2365,5 +2679,6 @@ class DashboardWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         # Closing the desktop dashboard hides it back to the tray instead of killing overlays.
+        self._settings_page.cancel_capture()
         event.ignore()
         self.hide()

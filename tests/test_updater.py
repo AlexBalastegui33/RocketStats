@@ -220,3 +220,33 @@ def test_resolve_install_dir_creates_rocketstats_subfolder_unless_already_named(
     custom_existing.mkdir()
     (custom_existing / "RocketStats.exe").write_bytes(b"")
     assert resolve_install_dir(custom_existing) == custom_existing
+
+
+def test_start_menu_shortcut_creates_valid_lnk_in_programs_dir(tmp_path: Path) -> None:
+    import sys
+
+    from src.system.start_menu import (
+        build_shortcut_powershell_script,
+        ensure_start_menu_shortcut,
+    )
+
+    fake_exe = tmp_path / "RocketStats" / "RocketStats.exe"
+    fake_exe.parent.mkdir(parents=True)
+    fake_exe.write_bytes(b"MZ")
+    programs_dir = tmp_path / "StartMenuPrograms"
+
+    script = build_shortcut_powershell_script(
+        shortcut_path=programs_dir / "RocketStats.lnk",
+        target_exe=fake_exe,
+        working_dir=fake_exe.parent,
+        icon_location=f"{fake_exe},0",
+    )
+    assert "WScript.Shell" in script
+    assert "RocketStats.exe" in script
+
+    if sys.platform == "win32":
+        ok, lnk_path = ensure_start_menu_shortcut(fake_exe, programs_dir=programs_dir)
+        assert ok is True
+        assert lnk_path == programs_dir / "RocketStats.lnk"
+        assert lnk_path.is_file()
+        assert lnk_path.stat().st_size > 100

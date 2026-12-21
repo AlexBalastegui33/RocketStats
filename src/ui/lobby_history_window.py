@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import time
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QMouseEvent, QShowEvent, QWheelEvent
@@ -84,7 +85,9 @@ class LobbyHistoryWindow(QWidget):
 
     SCALE_STEP = 0.05
     HIDDEN_EDIT_OPACITY = 0.45
-    FADE_DURATION_MS = 450
+    FADE_IN_DURATION_MS = 160
+    FADE_OUT_DURATION_MS = 200
+    HOLD_MIN_VISIBLE_MS = 300
     SAFETY_HIDE_MS = 18_000
 
     def __init__(
@@ -107,6 +110,8 @@ class LobbyHistoryWindow(QWidget):
         self._game_active = False
         self._game_minimized = False
         self._lobby_active = False
+        self._hold_showing = False
+        self._hold_shown_at: float = 0.0
         self._active_match_guid: str = ""
         self._teammates: list[PlayerRoleStats] = []
         self._opponents: list[PlayerRoleStats] = []
@@ -115,10 +120,15 @@ class LobbyHistoryWindow(QWidget):
         self._on_shown_callback: Callable[[], None] | None = None
 
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fade_anim.setDuration(self.FADE_DURATION_MS)
+        self._fade_anim.setDuration(self.FADE_OUT_DURATION_MS)
         self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._fade_anim.finished.connect(self._on_fade_finished)
         self._fading_out = False
+
+        self._hold_release_timer = QTimer(self)
+        self._hold_release_timer.setSingleShot(True)
+        self._hold_release_timer.setInterval(self.HOLD_MIN_VISIBLE_MS)
+        self._hold_release_timer.timeout.connect(self._on_hold_release_timeout)
 
         self._safety_timer = QTimer(self)
         self._safety_timer.setSingleShot(True)
@@ -284,15 +294,17 @@ class LobbyHistoryWindow(QWidget):
         self._game_active = bool(active)
         if not self._game_active:
             self._lobby_active = False
+            self._hold_showing = False
+            self._hold_release_timer.stop()
             self._safety_timer.stop()
-        self._apply_visibility()
+        self._apply_visibility(animate=False)
 
     def set_game_minimized(self, minimized: bool) -> None:
         new_val = bool(minimized)
         if self._game_minimized == new_val:
             return
         self._game_minimized = new_val
-        self._apply_visibility()
+        self._apply_visibility(animate=False)
 
     def set_user_visible(self, visible: bool, *, emit: bool = False) -> None:
         val = bool(visible)
@@ -300,7 +312,7 @@ class LobbyHistoryWindow(QWidget):
             return
         self._user_visible = val
         self._apply_styles()
-        self._apply_visibility()
+        self._apply_visibility(animate=False)
         if emit:
             self.visibility_toggled.emit(val)
 
@@ -310,7 +322,7 @@ class LobbyHistoryWindow(QWidget):
         self._cb_only_known.blockSignals(True)
         self._cb_only_known.setChecked(val)
         self._cb_only_known.blockSignals(False)
-        self._apply_visibility()
+        self._apply_visibility(animate=False)
         if emit:
             self.only_if_known_changed.emit(val)
 
@@ -332,12 +344,12 @@ class LobbyHistoryWindow(QWidget):
             return
         self._locked = locked
         self._drag_offset = None
-        if not locked:
-            self._cancel_fade()
+        self._hold_release_timer.stop()
+        self._cancel_fade()
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, locked)
         self._apply_styles()
         self._rebuild_rows()
-        self._apply_visibility()
+        self._apply_visibility(animate=False)
         if self.isVisible():
             _apply_win32_click_through(int(self.winId()), locked)
 
@@ -349,8 +361,8 @@ class LobbyHistoryWindow(QWidget):
         teammates: list[PlayerRoleStats],
         opponents: list[PlayerRoleStats],
     ) -> None:
-        """Display pre-kickoff lobby stats split by team."""
-        self._cancel_fade()
+        """Display pre-kickoff lobby stats split by team with a quick fade-in."""
+        self._hold_release_timer.stop()
         self._active_match_guid = match_guid
         self._playlist_lbl.setText(playlist_label)
         self._teammates = list(teammates)
@@ -359,18 +371,50 @@ class LobbyHistoryWindow(QWidget):
         self._rebuild_rows()
         if self._lobby_active:
             self._safety_timer.start(self.SAFETY_HIDE_MS)
-        self._apply_visibility()
+        self._apply_visibility(animate=True)
+
+    def set_hold_showing(self, holding: bool) -> None:
+        """Fade in on press with a 0.3s minimum visible time; fade out immediately if held >= 0.3s."""
+        new_val = bool(holding)
+        if new_val:
+            was_showing = self._hold_showing and self.isVisible() and not self._fading_out
+            self._hold_release_timer.stop()
+            if not was_showing:
+                self._hold_shown_at = time.monotonic()
+            self._hold_showing = True
+            self._apply_visibility(animate=True)
+            return
+
+        # Button released: guarantee at least HOLD_MIN_VISIBLE_MS (0.3s) total visible time;
+        # if already held >= 0.3s, start fade-out immediately on release.
+        if not self._hold_showing:
+            return
+        if self._locked and self.isVisible() and not self._lobby_active:
+            elapsed_ms = (time.monotonic() - self._hold_shown_at) * 1000.0
+            remaining_ms = round(self.HOLD_MIN_VISIBLE_MS - elapsed_ms)
+            if remaining_ms > 0:
+                self._hold_release_timer.start(remaining_ms)
+                return
+        self._hold_release_timer.stop()
+        self._hold_showing = False
+        self._apply_visibility(animate=True)
+
+    def _on_hold_release_timeout(self) -> None:
+        self._hold_showing = False
+        self._apply_visibility(animate=True)
 
     def clear_lobby(self) -> None:
         """Hide immediately without animation (e.g. on MatchDestroyed / sleep)."""
+        self._hold_release_timer.stop()
         self._cancel_fade()
         self._safety_timer.stop()
         self._lobby_active = False
+        self._hold_showing = False
         self._active_match_guid = ""
         self._teammates = []
         self._opponents = []
         self._rebuild_rows()
-        self._apply_visibility()
+        self._apply_visibility(animate=False)
 
     def fade_out_and_hide(self, match_guid: str = "") -> None:
         """Smoothly fade out the pre-kickoff overlay when the kickoff countdown ends."""
@@ -378,13 +422,38 @@ class LobbyHistoryWindow(QWidget):
             return
         self._safety_timer.stop()
         self._lobby_active = False
-        if not self._locked:
-            # Stay visible while the user is actively positioning it in F9 mode.
+        if not self._locked or self._hold_showing:
+            # Stay visible while positioning in F9 mode or while user holds scoreboard button.
             return
+        self._start_fade_out()
+
+    def _start_fade_in(self) -> None:
+        self._fading_out = False
+        self._fade_anim.stop()
+        was_visible = self.isVisible()
+        if not was_visible:
+            self.setWindowOpacity(0.0)
+            self.show()
+            _apply_win32_click_through(int(self.winId()), True)
+            if self._on_shown_callback is not None:
+                self._on_shown_callback()
+        else:
+            _apply_win32_click_through(int(self.winId()), True)
+        cur_op = self.windowOpacity()
+        if cur_op >= 0.99:
+            self.setWindowOpacity(1.0)
+            return
+        self._fade_anim.setDuration(self.FADE_IN_DURATION_MS)
+        self._fade_anim.setStartValue(cur_op)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.start()
+
+    def _start_fade_out(self) -> None:
         if not self.isVisible() or self._fading_out:
             return
         self._fading_out = True
         self._fade_anim.stop()
+        self._fade_anim.setDuration(self.FADE_OUT_DURATION_MS)
         self._fade_anim.setStartValue(self.windowOpacity())
         self._fade_anim.setEndValue(0.0)
         self._fade_anim.start()
@@ -400,24 +469,30 @@ class LobbyHistoryWindow(QWidget):
     def _on_fade_finished(self) -> None:
         was_fading = self._fading_out
         self._fading_out = False
-        if was_fading and self._locked and not self._lobby_active:
+        if was_fading and self._locked and not self._should_show_when_locked():
             self.hide()
             self.setWindowOpacity(1.0)
 
     def _has_any_known_player(self) -> bool:
         return any(p.encounters > 0 for p in (*self._teammates, *self._opponents))
 
+    def _has_lobby_roster(self) -> bool:
+        return bool(self._teammates or self._opponents)
+
     def _should_show_when_locked(self) -> bool:
         if not self._game_active or self._game_minimized or not self._user_visible:
             return False
+        if self._hold_showing and self._has_lobby_roster():
+            return True
         if not self._lobby_active:
             return False
         if self._only_if_known and not self._has_any_known_player():
             return False
         return True
 
-    def _apply_visibility(self) -> None:
+    def _apply_visibility(self, *, animate: bool = False) -> None:
         if not self._game_active or self._game_minimized:
+            self._hold_release_timer.stop()
             self._cancel_fade()
             if self.isVisible():
                 self.hide()
@@ -431,8 +506,16 @@ class LobbyHistoryWindow(QWidget):
             return
 
         if not self._should_show_when_locked():
-            if not self._fading_out and self.isVisible():
-                self.hide()
+            if animate and self.isVisible():
+                self._start_fade_out()
+            else:
+                self._cancel_fade()
+                if self.isVisible():
+                    self.hide()
+            return
+
+        if animate:
+            self._start_fade_in()
             return
 
         self._cancel_fade()
