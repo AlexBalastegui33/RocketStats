@@ -16,6 +16,7 @@ from functools import lru_cache
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAction,
     QCloseEvent,
     QColor,
     QFont,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -56,6 +58,9 @@ from src.dashboard_analytics import (
 )
 from src.database import TrackerDatabase
 from src.models import (
+    CORE_PLAYLIST_IDS,
+    EXTRA_PLAYLIST_IDS,
+    PLAYLISTS,
     MatchRecord,
     PlayerEncounterRecord,
     PlayerHistorySummary,
@@ -941,6 +946,7 @@ class PlayersH2HWidget(QWidget):
         self._selected_player_id: str | None = None
         self._rel_buttons: dict[PlayerRelation | None, QPushButton] = {}
         self._pl_buttons: dict[int | None, QPushButton] = {}
+        self._extra_pl_filter_actions: dict[int, QAction] = {}
 
         self._build_ui()
         self._sync_filter_checks()
@@ -1004,9 +1010,7 @@ class PlayersH2HWidget(QWidget):
         pl_lay.setSpacing(3)
         for pl_val, label in (
             (None, "Todas"),
-            (11, "2v2"),
-            (13, "3v3"),
-            (10, "1v1"),
+            *((pid, PLAYLISTS[pid].short_name) for pid in CORE_PLAYLIST_IDS),
         ):
             btn = QPushButton(label, pl_bar)
             btn.setObjectName("rangeBtn")
@@ -1015,6 +1019,21 @@ class PlayersH2HWidget(QWidget):
             btn.clicked.connect(lambda _c=False, p=pl_val: self.set_playlist_filter(p))
             pl_lay.addWidget(btn)
             self._pl_buttons[pl_val] = btn
+
+        self._extra_pl_filter_btn = QPushButton("Extras ▾", pl_bar)
+        self._extra_pl_filter_btn.setObjectName("rangeBtn")
+        self._extra_pl_filter_btn.setCheckable(True)
+        self._extra_pl_filter_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._extra_pl_filter_menu = QMenu(self._extra_pl_filter_btn)
+        self._extra_pl_filter_menu.setObjectName("dashMenu")
+        for pid in EXTRA_PLAYLIST_IDS:
+            act = QAction(PLAYLISTS[pid].display_name, self._extra_pl_filter_menu)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _c=False, p=pid: self.set_playlist_filter(p))
+            self._extra_pl_filter_menu.addAction(act)
+            self._extra_pl_filter_actions[pid] = act
+        self._extra_pl_filter_btn.setMenu(self._extra_pl_filter_menu)
+        pl_lay.addWidget(self._extra_pl_filter_btn)
         f_layout.addWidget(pl_bar)
 
         root.addWidget(filter_card)
@@ -1167,6 +1186,14 @@ class PlayersH2HWidget(QWidget):
             btn.setChecked(rel_val == self._relation_filter)
         for pl_val, btn in self._pl_buttons.items():
             btn.setChecked(pl_val == self._playlist_filter)
+        in_extra = self._playlist_filter in self._extra_pl_filter_actions
+        self._extra_pl_filter_btn.setChecked(in_extra)
+        if in_extra and self._playlist_filter is not None:
+            self._extra_pl_filter_btn.setText(f"{playlist_short_name(self._playlist_filter)} ▾")
+        else:
+            self._extra_pl_filter_btn.setText("Extras ▾")
+        for pid, act in self._extra_pl_filter_actions.items():
+            act.setChecked(pid == self._playlist_filter)
 
     def refresh_data(self) -> None:
         search = self._search_edit.text().strip()
@@ -1638,6 +1665,7 @@ class DashboardWindow(QMainWindow):
         self._selected_day: date | None = None
         self._dataset: DashboardDataset | None = None
         self._playlist_buttons: dict[int, QPushButton] = {}
+        self._extra_playlist_actions: dict[int, QAction] = {}
         self._range_buttons: dict[int | None, QPushButton] = {}
         self._nav_buttons: dict[int, QPushButton] = {}
         self._active_page: int = 0
@@ -1783,8 +1811,8 @@ class DashboardWindow(QMainWindow):
         pl_layout = QHBoxLayout(self._pl_bar)
         pl_layout.setContentsMargins(4, 4, 4, 4)
         pl_layout.setSpacing(4)
-        for pid, short in ((11, "2v2"), (13, "3v3"), (10, "1v1")):
-            btn = QPushButton(short, self._pl_bar)
+        for pid in CORE_PLAYLIST_IDS:
+            btn = QPushButton(PLAYLISTS[pid].short_name, self._pl_bar)
             btn.setObjectName("plTabBtn")
             btn.setCheckable(True)
             btn.setIconSize(QSize(18, 18))
@@ -1792,6 +1820,22 @@ class DashboardWindow(QMainWindow):
             btn.clicked.connect(lambda _c=False, p=pid: self.select_playlist(p))
             pl_layout.addWidget(btn)
             self._playlist_buttons[pid] = btn
+
+        self._extra_pl_btn = QPushButton("Extras ▾", self._pl_bar)
+        self._extra_pl_btn.setObjectName("plTabBtn")
+        self._extra_pl_btn.setCheckable(True)
+        self._extra_pl_btn.setIconSize(QSize(18, 18))
+        self._extra_pl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._extra_pl_menu = QMenu(self._extra_pl_btn)
+        self._extra_pl_menu.setObjectName("dashMenu")
+        for pid in EXTRA_PLAYLIST_IDS:
+            act = QAction(PLAYLISTS[pid].short_name, self._extra_pl_menu)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _c=False, p=pid: self.select_playlist(p))
+            self._extra_pl_menu.addAction(act)
+            self._extra_playlist_actions[pid] = act
+        self._extra_pl_btn.setMenu(self._extra_pl_menu)
+        pl_layout.addWidget(self._extra_pl_btn)
         topbar.addWidget(self._pl_bar)
 
         topbar.addStretch(1)
@@ -2233,6 +2277,32 @@ class DashboardWindow(QMainWindow):
                 font-size: 9pt;
                 font-weight: 600;
             }}
+            QPushButton#plTabBtn::menu-indicator, QPushButton#rangeBtn::menu-indicator {{
+                image: none;
+                width: 0px;
+            }}
+            QMenu#dashMenu {{
+                background-color: {BG_CARD};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_STRONG};
+                border-radius: 8px;
+                padding: 5px;
+                font-size: 8.8pt;
+            }}
+            QMenu#dashMenu::item {{
+                padding: 6px 14px 6px 10px;
+                border-radius: 5px;
+                color: {TEXT_SECONDARY};
+            }}
+            QMenu#dashMenu::item:selected {{
+                background-color: {BG_HOVER};
+                color: {TEXT_PRIMARY};
+            }}
+            QMenu#dashMenu::item:checked {{
+                background-color: {BG_ELEVATED};
+                color: {ACCENT_BLUE};
+                font-weight: 600;
+            }}
             QPushButton#plTabBtn:hover {{
                 background-color: rgba(255, 255, 255, 0.04);
                 color: {TEXT_PRIMARY};
@@ -2468,6 +2538,10 @@ class DashboardWindow(QMainWindow):
     def _sync_tab_checks(self) -> None:
         for pid, btn in self._playlist_buttons.items():
             btn.setChecked(pid == self._playlist_id)
+        in_extra = self._playlist_id in self._extra_playlist_actions
+        self._extra_pl_btn.setChecked(in_extra)
+        for pid, act in self._extra_playlist_actions.items():
+            act.setChecked(pid == self._playlist_id)
         for days_val, btn in self._range_buttons.items():
             btn.setChecked(days_val == self._range_days)
         for p_idx, btn in self._nav_buttons.items():
@@ -2475,16 +2549,29 @@ class DashboardWindow(QMainWindow):
 
     def _render_playlist_badges(self) -> None:
         assert self._dataset is not None
+        active_extra_badge = None
         for badge in self._dataset.playlist_badges:
-            btn = self._playlist_buttons.get(badge.playlist_id)
-            if btn is None:
-                continue
             mmr_part = f" · {badge.latest_mmr}" if badge.latest_mmr is not None else ""
-            btn.setText(f"{badge.short_name}{mmr_part}")
-            if badge.tier is not None:
-                btn.setIcon(_load_rank_icon(badge.tier, 18))
-            else:
-                btn.setIcon(QIcon())
+            icon = _load_rank_icon(badge.tier, 18) if badge.tier is not None else QIcon()
+            btn = self._playlist_buttons.get(badge.playlist_id)
+            if btn is not None:
+                btn.setText(f"{badge.short_name}{mmr_part}")
+                btn.setIcon(icon)
+                continue
+            act = self._extra_playlist_actions.get(badge.playlist_id)
+            if act is not None:
+                act.setText(f"{badge.short_name}{mmr_part}")
+                act.setIcon(icon)
+                if badge.playlist_id == self._playlist_id:
+                    active_extra_badge = (badge, mmr_part, icon)
+
+        if active_extra_badge is not None:
+            badge, mmr_part, icon = active_extra_badge
+            self._extra_pl_btn.setText(f"{badge.short_name}{mmr_part} ▾")
+            self._extra_pl_btn.setIcon(icon)
+        else:
+            self._extra_pl_btn.setText("Extras ▾")
+            self._extra_pl_btn.setIcon(QIcon())
 
     def _render_hero_and_kpis(self) -> None:
         ds = self._dataset

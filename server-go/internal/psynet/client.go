@@ -106,6 +106,10 @@ func PlaylistName(id int) string {
 		return "Snow Day"
 	case 34:
 		return "Tournaments"
+	case 61:
+		return "Ranked Quads (4v4)"
+	case 63:
+		return "Ranked Heatseeker"
 	default:
 		return fmt.Sprintf("Playlist %d", id)
 	}

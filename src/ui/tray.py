@@ -6,7 +6,7 @@ from PySide6.QtCore import QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
-from src.models import PLAYLISTS
+from src.models import CORE_PLAYLIST_IDS, EXTRA_PLAYLIST_IDS, PLAYLISTS
 
 
 def create_tray_icon(*, active: bool = True) -> QIcon:
@@ -158,7 +158,18 @@ class TrackerTray(QObject):
         playlist_menu.addSeparator()
 
         self._playlist_actions: dict[int, QAction] = {}
-        for pid in (11, 13, 10):
+        for pid in CORE_PLAYLIST_IDS:
+            info = PLAYLISTS[pid]
+            act = QAction(info.display_name, playlist_menu)
+            act.setCheckable(True)
+            act.setChecked((not auto_detect_playlist) and pid == active_playlist_id)
+            act.triggered.connect(lambda _c, p=pid: self.playlist_selected.emit(p))
+            self._playlist_group.addAction(act)
+            playlist_menu.addAction(act)
+            self._playlist_actions[pid] = act
+
+        playlist_menu.addSeparator()
+        for pid in EXTRA_PLAYLIST_IDS:
             info = PLAYLISTS[pid]
             act = QAction(info.display_name, playlist_menu)
             act.setCheckable(True)

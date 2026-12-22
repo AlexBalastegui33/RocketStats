@@ -164,3 +164,183 @@ def test_auto_detect_player_name_on_first_rocket_league_boot() -> None:
         "[0009.80] Party: HandleLocalPlayerLoginStatusChanged PlayerName=AlexBalastegui PlayerID=Steam|76561199047811285|0 LoginStatus=LS_LoggedIn IsPrimary=True IsInParty=False"
     )
     assert p2.detected_player_name == "AlexBalastegui"
+
+
+def test_party_creator_lifecycle_suppresses_launch_log_mmr_only_while_in_party() -> None:
+    from src.models import SkillUpdateEvent
+
+    parser = LaunchLogParser()
+
+    # Boot solo -> not in party; PartyLeaderMMR works normally.
+    parser.parse_events(
+        "[0009.29] Party: HandleLocalPlayerLoginStatusChanged PlayerName=AlexBalastegui "
+        "PlayerID=Steam|76561199047811285|0 LoginStatus=LS_LoggedIn IsPrimary=True IsInParty=False"
+    )
+    assert parser.in_party is False
+    assert parser.party_size == 1
+    assert parser.is_party_leader is True
+
+    # Creating a 1-person lobby (before any friend joins) is still solo (Members=1).
+    for ln in (
+        "[0017.12] Party: OnPartyCreated bWasSuccessful=(True) InPartyId:'PsyNet-eVaDSmGf'",
+        "[0017.12] Party: HandleJoinLobby bWasSuccessful=(True) LobbyUID:'PsyNet-eVaDSmGf'",
+        "[0017.12] Party: HandleLobbyMemberStatusUpdate LobbyUID=PsyNet-eVaDSmGf Members=1 MemberIndex=0 MemberID=Steam|76561199047811285|0",
+    ):
+        parser.parse_events(ln)
+    assert parser.in_party is False
+    assert parser.party_size == 1
+    assert parser.is_party_leader is True
+
+    # Friend joins -> Members=2, still leader -> in_party becomes True!
+    for ln in (
+        "[0101.14] Party: HandleLobbyMemberStatusUpdate LobbyUID=PsyNet-eVaDSmGf Members=2 MemberIndex=1 MemberID=Steam|76561198355509135|0",
+        "[0101.14] Party: ServerSetPartyLeader PlayerID=Steam|76561199047811285|0 OldPartyLeader=Steam|76561199047811285|0 NewPartyLeader=Steam|76561199047811285|0",
+    ):
+        parser.parse_events(ln)
+    assert parser.in_party is True
+    assert parser.party_size == 2
+    assert parser.is_party_leader is True
+
+    # Searching in a party must NOT emit SkillUpdateEvent from Launch.log,
+    # while still keeping last_playlist_id updated.
+    party_mm_events = [
+        ev
+        for ln in (
+            "[0117.06] Matchmaking: Pre-divide PartyLeaderMMR: 65.3422",
+            "[0117.06] Matchmaking: StartMatchmaking at 2026-12-17 23:03:17 in EU5 for playlists 11 on game server ",
+            "[0117.06] Matchmaking: PreferredRegions.Length=(5) PreferredPlaylists.Length=(1) Party.GetOrderedPartyMemberIDs().Length=(2)",
+        )
+        for ev in parser.parse_events(ln)
+        if isinstance(ev, SkillUpdateEvent)
+    ]
+    assert party_mm_events == []
+    assert parser.last_playlist_id == 11
+
+    # Friend leaves -> back to solo -> Launch.log MMR works again!
+    for ln in (
+        "[3571.46] Party: HandleLobbyMemberStatusUpdate LobbyUID=PsyNet-eVaDSmGf Members=1 MemberIndex=-1 MemberID= Status=Left",
+        "[3571.46] Party: Back down to one player, start party timeout",
+    ):
+        parser.parse_events(ln)
+    assert parser.in_party is False
+    assert parser.party_size == 1
+    assert parser.is_party_leader is True
+
+    solo_mm_events = [
+        ev
+        for ln in (
+            "[3600.00] Matchmaking: Pre-divide PartyLeaderMMR: 66.0000",
+            "[3600.00] Matchmaking: StartMatchmaking at 2026-12-17 23:55:00 in EU5 for playlists 11 on game server ",
+        )
+        for ev in parser.parse_events(ln)
+        if isinstance(ev, SkillUpdateEvent)
+    ]
+    assert len(solo_mm_events) == 1
+    assert solo_mm_events[0].mmr == 1420
+
+
+def test_joining_other_party_non_leader_and_leader_transfer() -> None:
+    from src.models import SkillUpdateEvent
+
+    parser = LaunchLogParser()
+    parser.parse_events(
+        "[0009.29] Party: HandleLocalPlayerLoginStatusChanged PlayerName=AlexBalastegui "
+        "PlayerID=Steam|76561199047811285|0 LoginStatus=LS_LoggedIn IsPrimary=True IsInParty=False"
+    )
+
+    # Join another player's party (HandleJoinLobby without OnPartyCreated)
+    parser.parse_events(
+        "[0050.00] Party: HandleJoinLobby bWasSuccessful=(True) LobbyUID:'PsyNet-OtherParty1'"
+    )
+    assert parser.in_party is True
+    assert parser.is_party_leader is False
+
+    parser.parse_events(
+        "[0050.10] Party: HandleLobbyMemberStatusUpdate LobbyUID=PsyNet-OtherParty1 Members=2 MemberIndex=1 MemberID=Steam|76561199047811285|0"
+    )
+    parser.parse_events(
+        "[0050.15] Party: ServerSetPartyLeader PlayerID=Steam|76561198355509135|0 "
+        "OldPartyLeader=Steam|76561198355509135|0 NewPartyLeader=Steam|76561198355509135|0"
+    )
+    assert parser.in_party is True
+    assert parser.party_size == 2
+    assert parser.is_party_leader is False
+
+    # Any Launch.log MMR line while non-leader MUST be ignored.
+    blocked = [
+        ev
+        for ln in (
+            "[0060.00] Matchmaking: Pre-divide PartyLeaderMMR: 45.0000",
+            "[0060.00] Matchmaking: StartMatchmaking at 2026-12-18 01:00:00 in EU5 for playlists 11 on game server ",
+        )
+        for ev in parser.parse_events(ln)
+        if isinstance(ev, SkillUpdateEvent)
+    ]
+    assert blocked == []
+
+    # Friend promotes local player to leader -> still in party, now is_party_leader=True.
+    parser.parse_events(
+        "[0120.00] Party: ServerSetPartyLeader PlayerID=Steam|76561199047811285|0 "
+        "OldPartyLeader=Steam|76561198355509135|0 NewPartyLeader=Steam|76561199047811285|0"
+    )
+    assert parser.in_party is True
+    assert parser.is_party_leader is True
+
+    # Self-heal back to solo if leaving party via HandleLeaveLobby or solo matchmaking length=1.
+    parser.parse_events(
+        "[0200.00] Matchmaking: PreferredRegions.Length=(5) PreferredPlaylists.Length=(1) Party.GetOrderedPartyMemberIDs().Length=(1)"
+    )
+    assert parser.in_party is False
+    assert parser.party_size == 1
+    assert parser.is_party_leader is True
+
+
+def test_tracker_controller_party_mode_allows_only_psynet_bridge_mmr() -> None:
+    """Verify TrackerController blocks Launch.log/OCR MMR in party and allows PsyNet Bridge."""
+    from types import SimpleNamespace
+
+    from src.main import TrackerController
+    from src.models import SkillUpdateEvent
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.received: list[SkillUpdateEvent] = []
+
+        def handle_skill_update(self, ev: SkillUpdateEvent) -> object:
+            self.received.append(ev)
+            return SimpleNamespace(matches=[])
+
+    ctrl = SimpleNamespace(
+        _in_party=True,
+        _party_size=2,
+        _is_party_leader=False,
+        _session=_FakeSession(),
+        _match_needs_ocr_confirmation=TrackerController._match_needs_ocr_confirmation,
+        _match_needs_mmr_fallback=TrackerController._match_needs_mmr_fallback,
+        _cancel_ocr_timers=lambda: None,
+        _cancel_bridge_post_match_timer=lambda: None,
+    )
+
+    # Local sources MUST be ignored while in party.
+    TrackerController._handle_skill_update(
+        ctrl, SkillUpdateEvent(playlist_id=11, mmr=900, source="launch_log")
+    )
+    TrackerController._handle_skill_update(
+        ctrl, SkillUpdateEvent(playlist_id=11, mmr=905, source="launch_log_seed")
+    )
+    TrackerController._handle_skill_update(
+        ctrl, SkillUpdateEvent(playlist_id=11, mmr=910, source="scoreboard_ocr")
+    )
+    assert ctrl._session.received == []
+
+    # PsyNet Bridge sources MUST pass through while in party.
+    TrackerController._handle_skill_update(
+        ctrl, SkillUpdateEvent(playlist_id=11, mmr=1412, source="psynet_bridge")
+    )
+    TrackerController._handle_skill_update(
+        ctrl, SkillUpdateEvent(playlist_id=11, mmr=1420, source="psynet_bridge_manual")
+    )
+    assert [(e.source, e.mmr) for e in ctrl._session.received] == [
+        ("psynet_bridge", 1412),
+        ("psynet_bridge_manual", 1420),
+    ]

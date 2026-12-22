@@ -192,6 +192,33 @@ def test_dashboard_window_renders_filters_by_calendar_day_and_switches_playlist(
         win.select_playlist(13)
         assert win._hero_mmr_lbl.text() == "1120"
         assert win._table.rowCount() == 0
+        assert win._extra_pl_btn.isChecked() is False
+
+        # Extra competitive playlists (Hoops, Snow Day, Dropshot, Torneos, Heatseeker, Rumble, 4v4)
+        db.insert_mmr_snapshot(session_id=1, playlist_id=27, mmr=812, recorded_at=now)
+        db.insert_mmr_snapshot(session_id=1, playlist_id=63, mmr=752, recorded_at=now)
+        db.insert_mmr_snapshot(session_id=1, playlist_id=34, mmr=1420, recorded_at=now)
+
+        win.select_playlist(27)
+        assert win._hero_mmr_lbl.text() == "812"
+        assert win._extra_pl_btn.isChecked() is True
+        assert "Hoops" in win._extra_pl_btn.text()
+        assert "812" in win._extra_pl_btn.text()
+
+        win.select_playlist(63)
+        assert win._hero_mmr_lbl.text() == "752"
+        assert "Heatseeker" in win._extra_pl_btn.text()
+
+        win.select_playlist(34)
+        assert win._hero_mmr_lbl.text() == "1420"
+        assert "Torneos" in win._extra_pl_btn.text()
+
+        # Players H2H filter also supports extra modes cleanly
+        win._players_page.set_playlist_filter(29)
+        assert win._players_page._extra_pl_filter_btn.isChecked() is True
+        assert "Dropshot" in win._players_page._extra_pl_filter_btn.text()
+        win._players_page.set_playlist_filter(None)
+        assert win._players_page._extra_pl_filter_btn.isChecked() is False
 
         win.hide()
         win.deleteLater()

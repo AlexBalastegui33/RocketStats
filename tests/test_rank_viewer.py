@@ -94,6 +94,20 @@ def test_rank_thresholds_2v2_3v3_1v1_and_tier_promotions() -> None:
     assert p_ssl.current_div_label == "SSL"
     assert p_ssl.prev_tier == 21
 
+    # Extra competitive playlists: Hoops (27), Rumble (28), Dropshot (29), Snow Day (30),
+    # Tournaments (34), Quads 4v4 (61 -> Extra Modes fallback), Heatseeker (63 -> Extra Modes fallback)
+    p_hoops = compute_rank_progress(27, 1096)
+    assert p_hoops.current_tier == 19  # GC I in Hoops (~1095)
+
+    p_tourney = compute_rank_progress(34, 1440)
+    assert p_tourney.current_tier == 19  # GC I in Tournaments (~1420)
+
+    p_quads = compute_rank_progress(61, 1080)
+    assert p_quads.current_tier == 18  # Champion III in Quads (Extra Modes scale)
+
+    p_heatseeker = compute_rank_progress(63, 752)
+    assert p_heatseeker.current_tier >= 10  # Platinum/Diamond band in Extra Modes scale
+
 
 def test_rank_viewer_window_render_and_f9_eye_toggle(qapp: QApplication) -> None:
     del qapp

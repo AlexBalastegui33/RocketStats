@@ -24,7 +24,19 @@ PLAYLISTS: dict[int, PlaylistInfo] = {
     10: PlaylistInfo(playlist_id=10, short_name="1v1", display_name="Ranked Duel (1v1)"),
     11: PlaylistInfo(playlist_id=11, short_name="2v2", display_name="Ranked Doubles (2v2)"),
     13: PlaylistInfo(playlist_id=13, short_name="3v3", display_name="Ranked Standard (3v3)"),
+    34: PlaylistInfo(playlist_id=34, short_name="Torneos", display_name="Torneos"),
+    27: PlaylistInfo(playlist_id=27, short_name="Hoops", display_name="Hoops"),
+    28: PlaylistInfo(playlist_id=28, short_name="Rumble", display_name="Rumble"),
+    29: PlaylistInfo(playlist_id=29, short_name="Dropshot", display_name="Dropshot"),
+    30: PlaylistInfo(playlist_id=30, short_name="Snow Day", display_name="Snow Day"),
+    63: PlaylistInfo(playlist_id=63, short_name="Heatseeker", display_name="Ranked Heatseeker"),
+    61: PlaylistInfo(playlist_id=61, short_name="4v4", display_name="Ranked Quads (4v4)"),
 }
+
+CORE_PLAYLIST_IDS: tuple[int, ...] = (11, 13, 10)
+EXTRA_PLAYLIST_IDS: tuple[int, ...] = (34, 27, 28, 29, 30, 63, 61)
+PLAYLIST_DISPLAY_ORDER: tuple[int, ...] = CORE_PLAYLIST_IDS + EXTRA_PLAYLIST_IDS
+TEAM_PLAYLIST_IDS: frozenset[int] = frozenset(pid for pid in PLAYLISTS if pid != 10)
 
 DEFAULT_PLAYLIST_ID = 11
 

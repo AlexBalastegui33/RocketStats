@@ -665,6 +665,228 @@
       }
     ]
   },
+  "34": {
+    "name": "Tournaments",
+    "ranks": [
+      {
+        "tier": 1,
+        "name": "Bronze I",
+        "divisions": {
+          "I": {"min": 96, "max": 115},
+          "II": {"min": 122, "max": 122},
+          "III": {"min": 139, "max": 154},
+          "IV": {"min": 160, "max": 160}
+        }
+      },
+      {
+        "tier": 2,
+        "name": "Bronze II",
+        "divisions": {
+          "I": {"min": 162, "max": 176},
+          "II": {"min": 183, "max": 197},
+          "III": {"min": 201, "max": 213},
+          "IV": {"min": 217, "max": 218}
+        }
+      },
+      {
+        "tier": 3,
+        "name": "Bronze III",
+        "divisions": {
+          "I": {"min": 224, "max": 238},
+          "II": {"min": 243, "max": 256},
+          "III": {"min": 260, "max": 275},
+          "IV": {"min": 277, "max": 280}
+        }
+      },
+      {
+        "tier": 4,
+        "name": "Silver I",
+        "divisions": {
+          "I": {"min": 282, "max": 298},
+          "II": {"min": 300, "max": 315},
+          "III": {"min": 320, "max": 335},
+          "IV": {"min": 337, "max": 342}
+        }
+      },
+      {
+        "tier": 5,
+        "name": "Silver II",
+        "divisions": {
+          "I": {"min": 344, "max": 358},
+          "II": {"min": 360, "max": 375},
+          "III": {"min": 382, "max": 395},
+          "IV": {"min": 397, "max": 400}
+        }
+      },
+      {
+        "tier": 6,
+        "name": "Silver III",
+        "divisions": {
+          "I": {"min": 402, "max": 418},
+          "II": {"min": 419, "max": 437},
+          "III": {"min": 439, "max": 455},
+          "IV": {"min": 457, "max": 460}
+        }
+      },
+      {
+        "tier": 7,
+        "name": "Gold I",
+        "divisions": {
+          "I": {"min": 462, "max": 478},
+          "II": {"min": 479, "max": 496},
+          "III": {"min": 498, "max": 516},
+          "IV": {"min": 517, "max": 520}
+        }
+      },
+      {
+        "tier": 8,
+        "name": "Gold II",
+        "divisions": {
+          "I": {"min": 522, "max": 538},
+          "II": {"min": 539, "max": 557},
+          "III": {"min": 558, "max": 576},
+          "IV": {"min": 577, "max": 580}
+        }
+      },
+      {
+        "tier": 9,
+        "name": "Gold III",
+        "divisions": {
+          "I": {"min": 581, "max": 598},
+          "II": {"min": 599, "max": 616},
+          "III": {"min": 618, "max": 636},
+          "IV": {"min": 637, "max": 640}
+        }
+      },
+      {
+        "tier": 10,
+        "name": "Platinum I",
+        "divisions": {
+          "I": {"min": 641, "max": 657},
+          "II": {"min": 659, "max": 675},
+          "III": {"min": 678, "max": 696},
+          "IV": {"min": 697, "max": 700}
+        }
+      },
+      {
+        "tier": 11,
+        "name": "Platinum II",
+        "divisions": {
+          "I": {"min": 701, "max": 717},
+          "II": {"min": 719, "max": 736},
+          "III": {"min": 738, "max": 756},
+          "IV": {"min": 757, "max": 760}
+        }
+      },
+      {
+        "tier": 12,
+        "name": "Platinum III",
+        "divisions": {
+          "I": {"min": 761, "max": 776},
+          "II": {"min": 779, "max": 797},
+          "III": {"min": 798, "max": 816},
+          "IV": {"min": 817, "max": 820}
+        }
+      },
+      {
+        "tier": 13,
+        "name": "Diamond I",
+        "divisions": {
+          "I": {"min": 823, "max": 843},
+          "II": {"min": 845, "max": 867},
+          "III": {"min": 868, "max": 889},
+          "IV": {"min": 892, "max": 900}
+        }
+      },
+      {
+        "tier": 14,
+        "name": "Diamond II",
+        "divisions": {
+          "I": {"min": 913, "max": 923},
+          "II": {"min": 925, "max": 947},
+          "III": {"min": 952, "max": 966},
+          "IV": {"min": 972, "max": 980}
+        }
+      },
+      {
+        "tier": 15,
+        "name": "Diamond III",
+        "divisions": {
+          "I": {"min": 981, "max": 1003},
+          "II": {"min": 1005, "max": 1027},
+          "III": {"min": 1034, "max": 1047},
+          "IV": {"min": 1052, "max": 1060}
+        }
+      },
+      {
+        "tier": 16,
+        "name": "Champion I",
+        "divisions": {
+          "I": {"min": 1064, "max": 1091},
+          "II": {"min": 1096, "max": 1126},
+          "III": {"min": 1128, "max": 1160},
+          "IV": {"min": 1162, "max": 1179}
+        }
+      },
+      {
+        "tier": 17,
+        "name": "Champion II",
+        "divisions": {
+          "I": {"min": 1181, "max": 1213},
+          "II": {"min": 1215, "max": 1247},
+          "III": {"min": 1255, "max": 1280},
+          "IV": {"min": 1282, "max": 1300}
+        }
+      },
+      {
+        "tier": 18,
+        "name": "Champion III",
+        "divisions": {
+          "I": {"min": 1302, "max": 1328},
+          "II": {"min": 1339, "max": 1367},
+          "III": {"min": 1374, "max": 1400},
+          "IV": {"min": 1402, "max": 1420}
+        }
+      },
+      {
+        "tier": 19,
+        "name": "Grand Champion I",
+        "divisions": {
+          "I": {"min": 1421, "max": 1458},
+          "II": {"min": 1460, "max": 1486},
+          "III": {"min": 1498, "max": 1526},
+          "IV": {"min": 1537, "max": 1559}
+        }
+      },
+      {
+        "tier": 20,
+        "name": "Grand Champion II",
+        "divisions": {
+          "I": {"min": 1561, "max": 1598},
+          "II": {"min": 1601, "max": 1637},
+          "III": {"min": 1638, "max": 1661},
+          "IV": {"min": 1677, "max": 1699}
+        }
+      },
+      {
+        "tier": 21,
+        "name": "Grand Champion III",
+        "divisions": {
+          "I": {"min": 1701, "max": 1731},
+          "II": {"min": 1744, "max": 1785},
+          "III": {"min": 1789, "max": 1821},
+          "IV": {"min": 1833, "max": 1859}
+        }
+      },
+      {
+        "tier": 22,
+        "name": "Supersonic Legend",
+        "divisions": {
+          "I": {"min": 1876, "max": 1933}
+        }
+      }
+    ]
+  },
   "27": {
     "name": "Hoops",
     "ranks": [
@@ -1549,228 +1771,6 @@
         "name": "Supersonic Legend",
         "divisions": {
           "I": {"min": 1261, "max": 1402}
-        }
-      }
-    ]
-  },
-  "34": {
-    "name": "Tournaments",
-    "ranks": [
-      {
-        "tier": 1,
-        "name": "Bronze I",
-        "divisions": {
-          "I": {"min": 0, "max": 118},
-          "II": {"min": 120, "max": 135},
-          "III": {"min": 138, "max": 156},
-          "IV": {"min": 157, "max": 160}
-        }
-      },
-      {
-        "tier": 2,
-        "name": "Bronze II",
-        "divisions": {
-          "I": {"min": 161, "max": 177},
-          "II": {"min": 179, "max": 197},
-          "III": {"min": 198, "max": 216},
-          "IV": {"min": 217, "max": 220}
-        }
-      },
-      {
-        "tier": 3,
-        "name": "Bronze III",
-        "divisions": {
-          "I": {"min": 221, "max": 238},
-          "II": {"min": 238, "max": 257},
-          "III": {"min": 258, "max": 276},
-          "IV": {"min": 276, "max": 280}
-        }
-      },
-      {
-        "tier": 4,
-        "name": "Silver I",
-        "divisions": {
-          "I": {"min": 280, "max": 298},
-          "II": {"min": 298, "max": 317},
-          "III": {"min": 317, "max": 336},
-          "IV": {"min": 336, "max": 340}
-        }
-      },
-      {
-        "tier": 5,
-        "name": "Silver II",
-        "divisions": {
-          "I": {"min": 340, "max": 358},
-          "II": {"min": 357, "max": 377},
-          "III": {"min": 377, "max": 396},
-          "IV": {"min": 396, "max": 400}
-        }
-      },
-      {
-        "tier": 6,
-        "name": "Silver III",
-        "divisions": {
-          "I": {"min": 400, "max": 418},
-          "II": {"min": 417, "max": 437},
-          "III": {"min": 436, "max": 456},
-          "IV": {"min": 456, "max": 462}
-        }
-      },
-      {
-        "tier": 7,
-        "name": "Gold I",
-        "divisions": {
-          "I": {"min": 460, "max": 478},
-          "II": {"min": 477, "max": 497},
-          "III": {"min": 497, "max": 516},
-          "IV": {"min": 516, "max": 524}
-        }
-      },
-      {
-        "tier": 8,
-        "name": "Gold II",
-        "divisions": {
-          "I": {"min": 520, "max": 538},
-          "II": {"min": 537, "max": 557},
-          "III": {"min": 556, "max": 576},
-          "IV": {"min": 576, "max": 585}
-        }
-      },
-      {
-        "tier": 9,
-        "name": "Gold III",
-        "divisions": {
-          "I": {"min": 580, "max": 598},
-          "II": {"min": 597, "max": 617},
-          "III": {"min": 616, "max": 636},
-          "IV": {"min": 636, "max": 654}
-        }
-      },
-      {
-        "tier": 10,
-        "name": "Platinum I",
-        "divisions": {
-          "I": {"min": 640, "max": 658},
-          "II": {"min": 657, "max": 677},
-          "III": {"min": 676, "max": 696},
-          "IV": {"min": 696, "max": 714}
-        }
-      },
-      {
-        "tier": 11,
-        "name": "Platinum II",
-        "divisions": {
-          "I": {"min": 700, "max": 718},
-          "II": {"min": 717, "max": 737},
-          "III": {"min": 736, "max": 756},
-          "IV": {"min": 756, "max": 774}
-        }
-      },
-      {
-        "tier": 12,
-        "name": "Platinum III",
-        "divisions": {
-          "I": {"min": 760, "max": 778},
-          "II": {"min": 776, "max": 797},
-          "III": {"min": 796, "max": 816},
-          "IV": {"min": 816, "max": 835}
-        }
-      },
-      {
-        "tier": 13,
-        "name": "Diamond I",
-        "divisions": {
-          "I": {"min": 820, "max": 844},
-          "II": {"min": 844, "max": 867},
-          "III": {"min": 868, "max": 891},
-          "IV": {"min": 891, "max": 914}
-        }
-      },
-      {
-        "tier": 14,
-        "name": "Diamond II",
-        "divisions": {
-          "I": {"min": 900, "max": 924},
-          "II": {"min": 924, "max": 947},
-          "III": {"min": 948, "max": 971},
-          "IV": {"min": 971, "max": 994}
-        }
-      },
-      {
-        "tier": 15,
-        "name": "Diamond III",
-        "divisions": {
-          "I": {"min": 980, "max": 1004},
-          "II": {"min": 1004, "max": 1027},
-          "III": {"min": 1028, "max": 1051},
-          "IV": {"min": 1051, "max": 1074}
-        }
-      },
-      {
-        "tier": 16,
-        "name": "Champion I",
-        "divisions": {
-          "I": {"min": 1060, "max": 1093},
-          "II": {"min": 1094, "max": 1127},
-          "III": {"min": 1128, "max": 1161},
-          "IV": {"min": 1161, "max": 1187}
-        }
-      },
-      {
-        "tier": 17,
-        "name": "Champion II",
-        "divisions": {
-          "I": {"min": 1180, "max": 1214},
-          "II": {"min": 1214, "max": 1247},
-          "III": {"min": 1248, "max": 1281},
-          "IV": {"min": 1281, "max": 1300}
-        }
-      },
-      {
-        "tier": 18,
-        "name": "Champion III",
-        "divisions": {
-          "I": {"min": 1300, "max": 1333},
-          "II": {"min": 1334, "max": 1367},
-          "III": {"min": 1368, "max": 1401},
-          "IV": {"min": 1401, "max": 1420}
-        }
-      },
-      {
-        "tier": 19,
-        "name": "Grand Champion I",
-        "divisions": {
-          "I": {"min": 1420, "max": 1458},
-          "II": {"min": 1459, "max": 1497},
-          "III": {"min": 1498, "max": 1536},
-          "IV": {"min": 1537, "max": 1560}
-        }
-      },
-      {
-        "tier": 20,
-        "name": "Grand Champion II",
-        "divisions": {
-          "I": {"min": 1560, "max": 1598},
-          "II": {"min": 1599, "max": 1637},
-          "III": {"min": 1638, "max": 1676},
-          "IV": {"min": 1677, "max": 1700}
-        }
-      },
-      {
-        "tier": 21,
-        "name": "Grand Champion III",
-        "divisions": {
-          "I": {"min": 1701, "max": 1743},
-          "II": {"min": 1744, "max": 1787},
-          "III": {"min": 1788, "max": 1829},
-          "IV": {"min": 1832, "max": 1860}
-        }
-      },
-      {
-        "tier": 22,
-        "name": "Supersonic Legend",
-        "divisions": {
-          "I": {"min": 1861, "max": 2033}
         }
       }
     ]

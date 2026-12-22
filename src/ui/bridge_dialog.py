@@ -23,6 +23,7 @@ from src.collectors.mmr_bridge_client import (
     check_bridge_health,
     fetch_player_mmr,
 )
+from src.models import PLAYLIST_DISPLAY_ORDER, playlist_display_name
 from src.ui.tray import create_tray_icon
 
 
@@ -223,10 +224,11 @@ class BridgeSettingsDialog(QDialog):
                 f"Estado /health: {health.get('status', 'ok')} (en pausa: {health.get('in_cooldown', False)})",
                 f"Playlists recibidas: {len(res.playlists)} (caché: {res.cached})",
             ]
-            for pl_id in (11, 13, 10):
+            for pl_id in PLAYLIST_DISPLAY_ORDER:
                 pl = res.playlists.get(pl_id)
                 if pl is not None:
-                    lines.append(f"  • {pl.playlist_name}: {pl.skill_rating} MMR ({pl.tier_name})")
+                    pl_label = playlist_display_name(pl_id)
+                    lines.append(f"  • {pl_label}: {pl.skill_rating} MMR ({pl.tier_name})")
             QMessageBox.information(self, "Servidor MMR conectado", "\n".join(lines))
             return
 

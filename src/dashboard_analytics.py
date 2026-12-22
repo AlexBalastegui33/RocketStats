@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from src.database import TrackerDatabase
-from src.models import PLAYLISTS, MatchRecord
+from src.models import PLAYLIST_DISPLAY_ORDER, PLAYLISTS, MatchRecord
 from src.rank_thresholds import (
     RANK_BRONZE_I,
     RANK_SUPERSONIC_LEGEND,
@@ -14,6 +14,7 @@ from src.rank_thresholds import (
     compute_rank_progress,
     infer_tier_division,
     load_playlist_thresholds,
+    resolve_threshold_playlist_id,
     tier_name,
 )
 
@@ -123,7 +124,8 @@ def _to_local_date(dt: datetime) -> date:
 def get_playlist_rank_bands(playlist_id: int) -> list[RankBand]:
     """Build contiguous per-tier `(tier, name, min_mmr, max_mmr, division_thresholds)` bands."""
     tables = load_playlist_thresholds()
-    rows = tables.get(playlist_id) or tables.get(11) or ()
+    resolved = resolve_threshold_playlist_id(playlist_id)
+    rows = tables.get(resolved) or tables.get(11) or ()
     by_tier: dict[int, tuple[int, int]] = {}
     divs_by_tier: dict[int, list[tuple[int, int]]] = {}
     for tier, div, lo, hi in rows:
@@ -349,7 +351,7 @@ def build_dashboard_dataset(
     )
 
     badges: list[PlaylistSummaryBadge] = []
-    for pid in (11, 13, 10):
+    for pid in PLAYLIST_DISPLAY_ORDER:
         info = PLAYLISTS[pid]
         pl_hist = db.get_mmr_history(playlist_id=pid)
         pl_matches = db.get_all_matches(playlist_id=pid)

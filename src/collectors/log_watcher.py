@@ -21,9 +21,16 @@ from src.collectors.log_patterns import (
     LOCAL_PLAYER_NAME_PATTERNS,
     MATCH_ENDED_LOG_PATTERN,
     MATCHMAKING_CANCEL_PATTERN,
+    MATCHMAKING_PARTY_SIZE_PATTERN,
     MATCHMAKING_START_PATTERN,
     MU_ONLY_PATTERN,
+    PARTY_CREATED_PATTERN,
+    PARTY_EXITED_PATTERN,
+    PARTY_JOIN_LOBBY_PATTERN,
     PARTY_LEADER_MMR_PATTERN,
+    PARTY_LEADER_SET_PATTERN,
+    PARTY_LOGIN_STATUS_PATTERN,
+    PARTY_MEMBER_STATUS_PATTERN,
     PLAYLIST_CONTEXT_PATTERN,
     RESERVATION_JOIN_PATTERN,
     REWARD_MATCH_ID_PATTERN,
@@ -87,6 +94,12 @@ class LaunchLogParser:
         self._in_training: bool = False
         self._is_searching: bool = False
         self._menu_entered_count: int = 0
+        self._in_party: bool = False
+        self._party_size: int = 1
+        self._party_lobby_uid: str | None = None
+        self._created_lobby_uid: str | None = None
+        self._party_leader_identity: tuple[str, str] | None = None
+        self._is_party_leader_hint: bool = True
 
     @property
     def last_playlist_id(self) -> int | None:
@@ -113,6 +126,127 @@ class LaunchLogParser:
     @property
     def menu_entered_count(self) -> int:
         return self._menu_entered_count
+
+    @property
+    def in_party(self) -> bool:
+        """Return True when the local player is in a party with 2+ members."""
+        return self._in_party
+
+    @property
+    def party_size(self) -> int:
+        return self._party_size
+
+    @property
+    def party_leader_identity(self) -> tuple[str, str] | None:
+        return self._party_leader_identity
+
+    @property
+    def is_party_leader(self) -> bool:
+        if not self._in_party:
+            return True
+        if (
+            self._party_leader_identity is not None
+            and self.detected_player_identity is not None
+        ):
+            return self._party_leader_identity == self.detected_player_identity
+        return self._is_party_leader_hint
+
+    @property
+    def party_state(self) -> tuple[bool, int, bool]:
+        """Return (in_party, party_size, is_party_leader)."""
+        return (self._in_party, self._party_size, self.is_party_leader)
+
+    def reset_party_state(self) -> None:
+        """Reset party membership and leader tracking to solo defaults."""
+        self._in_party = False
+        self._party_size = 1
+        self._party_lobby_uid = None
+        self._created_lobby_uid = None
+        self._party_leader_identity = None
+        self._is_party_leader_hint = True
+        self._pending_party_leader_mu = None
+
+    def reset_session_state(self) -> None:
+        """Reset transient per-launch state after Launch.log rotation or stale seed."""
+        self.reset_party_state()
+        self._active_match = None
+        self._in_training = False
+        self._is_searching = False
+
+    def _update_party_state(self, cleaned: str) -> None:
+        """Track party membership, size, and leader directly from Launch.log Party: lines."""
+        login_match = PARTY_LOGIN_STATUS_PATTERN.search(cleaned)
+        if login_match:
+            if login_match.group("in_party").lower() == "false":
+                self.reset_party_state()
+            return
+
+        created_match = PARTY_CREATED_PATTERN.search(cleaned)
+        if created_match:
+            lobby_uid = created_match.group("lobby_uid").strip()
+            self._created_lobby_uid = lobby_uid
+            self._party_lobby_uid = lobby_uid
+            self._party_leader_identity = self.detected_player_identity
+            self._is_party_leader_hint = True
+            return
+
+        join_match = PARTY_JOIN_LOBBY_PATTERN.search(cleaned)
+        if join_match:
+            lobby_uid = join_match.group("lobby_uid").strip()
+            self._party_lobby_uid = lobby_uid
+            if self._created_lobby_uid != lobby_uid:
+                self._in_party = True
+                self._party_size = max(self._party_size, 2)
+                self._is_party_leader_hint = False
+                self._party_leader_identity = None
+                self._pending_party_leader_mu = None
+            return
+
+        member_match = PARTY_MEMBER_STATUS_PATTERN.search(cleaned)
+        if member_match:
+            members = int(member_match.group("members"))
+            was_in_party = self._in_party
+            self._party_size = max(1, members)
+            self._in_party = members >= 2
+            if not self._in_party:
+                self._party_leader_identity = None
+                self._is_party_leader_hint = True
+            if was_in_party != self._in_party:
+                self._pending_party_leader_mu = None
+            return
+
+        if PARTY_EXITED_PATTERN.search(cleaned):
+            self.reset_party_state()
+            return
+
+        leader_match = PARTY_LEADER_SET_PATTERN.search(cleaned)
+        if leader_match:
+            leader_id = (
+                leader_match.group("platform").strip().lower(),
+                leader_match.group("player_id").strip(),
+            )
+            self._party_leader_identity = leader_id
+            if self.detected_player_identity is not None:
+                self._is_party_leader_hint = leader_id == self.detected_player_identity
+                if leader_id != self.detected_player_identity:
+                    self._in_party = True
+                    self._party_size = max(self._party_size, 2)
+                    self._pending_party_leader_mu = None
+            return
+
+        mm_size_match = MATCHMAKING_PARTY_SIZE_PATTERN.search(cleaned)
+        if mm_size_match:
+            members = int(mm_size_match.group("members"))
+            was_in_party = self._in_party
+            self._party_size = max(1, members)
+            self._in_party = members >= 2
+            if not self._in_party:
+                self._party_leader_identity = None
+                self._is_party_leader_hint = True
+                self._created_lobby_uid = None
+                self._party_lobby_uid = None
+            if was_in_party != self._in_party:
+                self._pending_party_leader_mu = None
 
     def is_debug_relevant(self, line: str) -> bool:
         lowered = line.lower()
@@ -322,6 +456,29 @@ class LaunchLogParser:
         if self._debug_log and self.is_debug_relevant(cleaned):
             self._debug_sink(f"[DEBUG-LOG] {cleaned}")
 
+        # Keep party membership / leader state up to date before evaluating MMR lines.
+        self._update_party_state(cleaned)
+
+        # While in a party (2+ members), Rocket League's Launch.log PartyLeaderMMR can
+        # report another player's MMR; still update playlist context, but suppress local
+        # MMR updates so only the PsyNet server bridge updates personal MMR.
+        if self._in_party:
+            start_mm_match = START_MATCHMAKING_PLAYLISTS_PATTERN.search(cleaned)
+            if start_mm_match:
+                playlist_ids = [
+                    int(part.strip())
+                    for part in start_mm_match.group("playlists").split(",")
+                    if part.strip().isdigit()
+                ]
+                self._pending_party_leader_mu = None
+                if len(playlist_ids) == 1:
+                    self._last_playlist_id = playlist_ids[0]
+                return None
+            pl_match = PLAYLIST_CONTEXT_PATTERN.search(cleaned)
+            if pl_match:
+                self._last_playlist_id = int(pl_match.group("playlist"))
+            return None
+
         # 0a) Current Rocket League patch: `Matchmaking: Pre-divide PartyLeaderMMR: 71.7221`
         leader_match = PARTY_LEADER_MMR_PATTERN.search(cleaned)
         if leader_match:
@@ -417,16 +574,22 @@ class IncrementalLogTailer:
         self._offset = 0
         self._file_signature: tuple[int, int, int] | None = None
         self._partial_line = ""
+        self._rotated_on_last_poll = False
 
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def rotated_on_last_poll(self) -> bool:
+        return self._rotated_on_last_poll
 
     def _signature_for_stat(self, st: os.stat_result) -> tuple[int, int, int]:
         return (st.st_dev, st.st_ino, getattr(st, "st_ctime_ns", int(st.st_ctime * 1e9)))
 
     def poll_lines(self) -> list[str]:
         """Read any newly appended complete lines since the last poll."""
+        self._rotated_on_last_poll = False
         try:
             st = self._path.stat()
         except FileNotFoundError:
@@ -455,6 +618,7 @@ class IncrementalLogTailer:
             self._offset = 0
             self._partial_line = ""
             self._file_signature = signature
+            self._rotated_on_last_poll = True
         elif self._file_signature is None:
             self._file_signature = signature
 
@@ -495,6 +659,7 @@ class LogWatcherWorker(QObject):
     match_ended = Signal(object)  # MatchEndedEvent
     training_state_changed = Signal(bool)
     searching_state_changed = Signal(bool)
+    party_state_changed = Signal(bool, int, bool)  # (in_party, party_size, is_party_leader)
     menu_entered = Signal()
     player_name_detected = Signal(str)
     player_id_detected = Signal(str, str)  # (platform, player_id)
@@ -523,6 +688,7 @@ class LogWatcherWorker(QObject):
         self._emitted_player_identity: tuple[str, str] | None = None
         self._emitted_training_state: bool | None = None
         self._emitted_searching_state: bool = False
+        self._emitted_party_state: tuple[bool, int, bool] = (False, 1, True)
         self._emitted_menu_count: int = 0
 
     def stop(self) -> None:
@@ -561,22 +727,47 @@ class LogWatcherWorker(QObject):
             # Sync menu counter after historical seed so old Main Menu lines don't fire on live tail.
             self._emitted_menu_count = self._parser.menu_entered_count
             if log_is_fresh:
-                for event in latest_by_playlist.values():
-                    seeded = replace(event, source="launch_log_seed")
+                if self._parser.party_state != self._emitted_party_state:
+                    self._emitted_party_state = self._parser.party_state
                     logger.info(
-                        "[LogWatcher] Seed SkillUpdate playlist=%d mmr=%d mu=%s",
-                        seeded.playlist_id,
-                        seeded.mmr,
-                        seeded.mu,
+                        "[LogWatcher] Seed PartyState in_party=%s members=%d is_leader=%s",
+                        *self._emitted_party_state,
                     )
-                    self.skill_updated.emit(seeded)
-            elif latest_by_playlist:
-                logger.info(
-                    "[LogWatcher] Omitido seed antiguo de Launch.log (>30s sin cambios); esperando MMR real al buscar partido."
-                )
+                    self.party_state_changed.emit(*self._emitted_party_state)
+                if self._parser.in_party:
+                    if latest_by_playlist:
+                        logger.info(
+                            "[LogWatcher] Seed MMR omitido porque estás en party (members=%d); usando solo PsyNet Bridge.",
+                            self._parser.party_size,
+                        )
+                else:
+                    for event in latest_by_playlist.values():
+                        seeded = replace(event, source="launch_log_seed")
+                        logger.info(
+                            "[LogWatcher] Seed SkillUpdate playlist=%d mmr=%d mu=%s",
+                            seeded.playlist_id,
+                            seeded.mmr,
+                            seeded.mu,
+                        )
+                        self.skill_updated.emit(seeded)
+            else:
+                self._parser.reset_session_state()
+                if latest_by_playlist:
+                    logger.info(
+                        "[LogWatcher] Omitido seed antiguo de Launch.log (>30s sin cambios); esperando MMR real al buscar partido."
+                    )
 
         while not self._stop_event.is_set():
             new_lines = self._tailer.poll_lines()
+            if self._tailer.rotated_on_last_poll:
+                self._parser.reset_session_state()
+                if self._parser.party_state != self._emitted_party_state:
+                    self._emitted_party_state = self._parser.party_state
+                    logger.info(
+                        "[LogWatcher] PartyState reiniciado tras rotación de Launch.log: in_party=%s members=%d is_leader=%s",
+                        *self._emitted_party_state,
+                    )
+                    self.party_state_changed.emit(*self._emitted_party_state)
             for line in new_lines:
                 for ev in self._parser.parse_events(line):
                     if isinstance(ev, SkillUpdateEvent):
@@ -621,6 +812,13 @@ class LogWatcherWorker(QObject):
                     self._emitted_searching_state = self._parser.is_searching
                     logger.info("[LogWatcher] SearchingState=%s", self._emitted_searching_state)
                     self.searching_state_changed.emit(self._emitted_searching_state)
+                if self._parser.party_state != self._emitted_party_state:
+                    self._emitted_party_state = self._parser.party_state
+                    logger.info(
+                        "[LogWatcher] PartyState in_party=%s members=%d is_leader=%s",
+                        *self._emitted_party_state,
+                    )
+                    self.party_state_changed.emit(*self._emitted_party_state)
                 if self._parser.menu_entered_count != self._emitted_menu_count:
                     self._emitted_menu_count = self._parser.menu_entered_count
                     logger.info("[LogWatcher] MenuEntered")

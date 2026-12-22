@@ -211,6 +211,9 @@ class TrackerController(QObject):
         self._bridge_post_match_playlist_id: int | None = None
         self._last_bridge_request_monotonic: float = 0.0
         self._startup_bridge_fetched: bool = False
+        self._in_party: bool = False
+        self._party_size: int = 1
+        self._is_party_leader: bool = True
         self._debug_issues: dict[str, str] = {}
 
         self._threads: list[QThread] = []
@@ -447,6 +450,7 @@ class TrackerController(QObject):
         log_worker.match_ended.connect(self._handle_match_ended)
         log_worker.training_state_changed.connect(self._handle_training_state)
         log_worker.searching_state_changed.connect(self._handle_searching_state)
+        log_worker.party_state_changed.connect(self._handle_party_state)
         log_worker.menu_entered.connect(self._handle_menu_entered)
         log_worker.player_name_detected.connect(self._on_player_name_detected)
         log_worker.player_id_detected.connect(self._on_player_id_detected)
@@ -485,6 +489,9 @@ class TrackerController(QObject):
         self._cancel_ocr_timers()
         self._cancel_bridge_timers()
         self._startup_bridge_fetched = False
+        self._in_party = False
+        self._party_size = 1
+        self._is_party_leader = True
         self._last_match_destroyed_monotonic = 0.0
         self._api_worker = None
 
@@ -529,11 +536,50 @@ class TrackerController(QObject):
         return False
 
     def _handle_skill_update(self, event: SkillUpdateEvent) -> None:
+        if self._in_party and event.source in (
+            "launch_log",
+            "launch_log_seed",
+            "scoreboard_ocr",
+        ):
+            get_logger().info(
+                "[Controller] En party (miembros=%d, líder=%s) -> ignorado MMR local de %s "
+                "(pl=%d, mmr=%d); actualización exclusiva vía PsyNet Bridge.",
+                self._party_size,
+                self._is_party_leader,
+                event.source,
+                event.playlist_id,
+                event.mmr,
+            )
+            return
         snapshot = self._session.handle_skill_update(event)
         if not self._match_needs_ocr_confirmation(snapshot, event.playlist_id):
             self._cancel_ocr_timers()
         if not self._match_needs_mmr_fallback(snapshot, event.playlist_id):
             self._cancel_bridge_post_match_timer()
+
+    def _handle_party_state(
+        self, in_party: bool, party_size: int, is_party_leader: bool
+    ) -> None:
+        prev_in_party = self._in_party
+        self._in_party = in_party
+        self._party_size = party_size
+        self._is_party_leader = is_party_leader
+        if in_party:
+            self._cancel_ocr_timers()
+            get_logger().info(
+                "[Controller] En party (miembros=%d, líder=%s) -> MMR se actualizará únicamente vía PsyNet Bridge.",
+                party_size,
+                is_party_leader,
+            )
+            if self._bridge_credentials() is None:
+                self._set_debug_issue(
+                    "bridge",
+                    "En party: el MMR solo se actualiza vía PsyNet Bridge, pero falta configurarlo.",
+                )
+        elif prev_in_party:
+            get_logger().info(
+                "[Controller] Fuera de party (solo) -> reactivada actualización normal de MMR."
+            )
 
     def _handle_live_score_update(self, event: LiveScoreEvent) -> None:
         self._session.handle_live_score_update(event)
@@ -885,7 +931,7 @@ class TrackerController(QObject):
             configured_delay = max(5.0, float(self._config.mmr_bridge_post_match_delay_sec))
             delay_sec = (
                 configured_delay
-                if self._config.scoreboard_ocr_enabled
+                if (self._config.scoreboard_ocr_enabled and not self._in_party)
                 else min(10.0, configured_delay)
             )
         self._start_bridge_post_match_timer(int(delay_sec * 1000))
@@ -1102,7 +1148,12 @@ class TrackerController(QObject):
         self._ocr_scheduled_match_id = None
 
     def _trigger_ocr_if_needed(self, playlist_id: int, *, reason: str) -> None:
-        if not self._config.scoreboard_ocr_enabled or not self._game_active or self._simulate:
+        if (
+            self._in_party
+            or not self._config.scoreboard_ocr_enabled
+            or not self._game_active
+            or self._simulate
+        ):
             return
         now = time.monotonic()
         if now - self._last_ocr_trigger_monotonic < 3.0:
@@ -1131,7 +1182,7 @@ class TrackerController(QObject):
 
     def _schedule_scoreboard_ocr(self, snapshot: SessionSnapshot) -> None:
         """Schedule at most 2 lean post-match scoreboard confirmation checks (+11.5s, +16.0s)."""
-        if not self._config.scoreboard_ocr_enabled or not snapshot.matches:
+        if self._in_party or not self._config.scoreboard_ocr_enabled or not snapshot.matches:
             return
         last = snapshot.matches[-1]
         if not self._match_needs_ocr_confirmation(snapshot, last.playlist_id):
@@ -1169,6 +1220,14 @@ class TrackerController(QObject):
         if result.is_mvp is True:
             self._session.mark_latest_match_mvp(playlist_id, True)
         if result.mmr is not None:
+            if self._in_party:
+                get_logger().info(
+                    "[Controller] En party -> ignorado MMR de ScoreboardOCR (pl=%d, mmr=%d); "
+                    "usando solo PsyNet Bridge.",
+                    playlist_id,
+                    result.mmr,
+                )
+                return
             print(
                 f"[ScoreboardOCR] MMR confirmado en marcador (PL {playlist_id}): "
                 f"{result.mmr} (delta={result.delta}, mvp={result.is_mvp})",

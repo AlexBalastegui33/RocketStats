@@ -33,6 +33,7 @@ DEBUG_LOG_KEYWORDS: tuple[str, ...] = (
     "matchmaking",
     "psynet",
     "onlinegameskill",
+    "party:",
 )
 
 # 0) Current Rocket League patch format (2025/2026+):
@@ -236,4 +237,61 @@ LOCAL_PLAYER_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
 #    [0013.50] Log: [HandleVoiceModerationAgreementCallback] EpicAccountId=82bb4d471e9a4c5d850da0dad8fb7006
 LOCAL_EPIC_ACCOUNT_ID_PATTERN: re.Pattern[str] = re.compile(
     r"""(?ix)\bEpicAccountId=(?P<player_id>[0-9a-f]{32})\b"""
+)
+
+# 9) Party membership & party leader lifecycle (EAC-safe, Launch.log only):
+#    [0009.29] Party: HandleLocalPlayerLoginStatusChanged PlayerName=... IsPrimary=True IsInParty=False
+#    [0017.12] Party: OnPartyCreated bWasSuccessful=(True) InPartyId:'PsyNet-eVaDSmGf'
+#    [0017.12] Party: HandleJoinLobby bWasSuccessful=(True) LobbyUID:'PsyNet-eVaDSmGf'
+#    [0101.14] Party: HandleLobbyMemberStatusUpdate LobbyUID=PsyNet-eVaDSmGf Members=2 MemberIndex=1 MemberID=...
+#    [0101.14] Party: ServerSetPartyLeader PlayerID=... OldPartyLeader=... NewPartyLeader=Steam|...|0
+#    [3571.46] Party: Back down to one player, start party timeout
+#    [0117.06] Matchmaking: ... Party.GetOrderedPartyMemberIDs().Length=(2)
+PARTY_LOGIN_STATUS_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Party:\s*HandleLocalPlayerLoginStatusChanged\s+.*?
+    \bIsPrimary=True\b.*?\bIsInParty=(?P<in_party>True|False)\b
+    """
+)
+
+PARTY_CREATED_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Party:\s*OnPartyCreated\s+bWasSuccessful=\(True\)\s+InPartyId:'(?P<lobby_uid>[^'\r\n]+)'
+    """
+)
+
+PARTY_JOIN_LOBBY_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Party:\s*HandleJoinLobby\s+bWasSuccessful=\(True\)\s+LobbyUID:'(?P<lobby_uid>[^'\r\n]+)'
+    """
+)
+
+PARTY_MEMBER_STATUS_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Party:\s*HandleLobbyMemberStatusUpdate\b.*?
+    \bMembers=(?P<members>\d+)
+    (?:.*?\bStatus=(?P<status>[A-Za-z0-9_]+))?
+    """
+)
+
+PARTY_LEADER_SET_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Party:\s*(?:Server|Client|Handle)?(?:Set)?PartyLeader(?:Changed)?\b.*?
+    \bNewPartyLeader=(?P<platform>Steam|Epic|PS4|XboxOne|Switch)\|(?P<player_id>[A-Za-z0-9_-]+)\|\d+
+    """
+)
+
+PARTY_EXITED_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Party:\s*(?:
+        Back\s+down\s+to\s+one\s+player
+        | (?:On|Handle)?(?:LeaveLobby|LeaveParty|DestroyParty|LobbyDestroyed|PartyDestroyed|KickedFromParty|PartyTimeout)\b
+    )
+    """
+)
+
+MATCHMAKING_PARTY_SIZE_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    Party\.GetOrderedPartyMemberIDs\(\)\.Length=\((?P<members>\d+)\)
+    """
 )

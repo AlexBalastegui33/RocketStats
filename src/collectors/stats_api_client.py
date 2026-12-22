@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, Signal
 from src.diagnostics import get_logger
 from src.models import (
     PLAYLISTS,
+    TEAM_PLAYLIST_IDS,
     LobbyPlayerInfo,
     LobbyRosterEvent,
     MatchEndedEvent,
@@ -485,8 +486,8 @@ def _extract_is_mvp(
         for p in players_raw
         if isinstance(p, dict) and _extract_player_team(p) == local_team
     ]
-    # Require a team match (2+ teammates, or explicitly 2v2/3v3 even if a teammate left).
-    if len(teammates) < 2 and playlist_id not in (11, 13):
+    # Require a team match (2+ teammates, or explicitly a team playlist even if a teammate left).
+    if len(teammates) < 2 and playlist_id not in TEAM_PLAYLIST_IDS:
         return False
 
     local_score = _extract_player_score(local_player)

@@ -38,6 +38,8 @@ PLAYLIST_NAMES: dict[int, str] = {
     29: "Dropshot",
     30: "Snow Day",
     34: "Tournaments",
+    61: "Ranked Quads (4v4)",
+    63: "Ranked Heatseeker",
 }
 
 TIER_NAMES: tuple[str, ...] = (
@@ -106,6 +108,13 @@ _PLAYLIST_LABEL_TO_ID: dict[str, int] = {
     "snow day": 30,
     "tournament matches": 34,
     "tournaments": 34,
+    "ranked 4v4 quads": 61,
+    "ranked quads 4v4": 61,
+    "ranked quads (4v4)": 61,
+    "quads": 61,
+    "ranked heatseeker": 63,
+    "heatseeker": 63,
+    "heatseeker doubles": 63,
 }
 
 
@@ -315,7 +324,7 @@ def fetch_playlist_from_trn_api(
 
 def format_thresholds_json(data: dict[str, dict[str, object]]) -> str:
     """Render thresholds dict into clean, human-editable JSON."""
-    preferred_order = ["11", "13", "10", "27", "28", "29", "30", "34"]
+    preferred_order = ["11", "13", "10", "34", "27", "28", "29", "30", "63", "61"]
     pids = [p for p in preferred_order if p in data] + [
         p for p in sorted(data.keys(), key=int) if p not in preferred_order
     ]

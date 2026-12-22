@@ -401,11 +401,12 @@ class _RankViewerCanvas(QWidget):
             "MMR",
         )
 
-        # Subtle playlist tag (2v2 / 3v3 / 1v1) at top-left of active card
+        # Subtle playlist tag (2v2 / 3v3 / 1v1 / Hoops / Heatseeker / etc.) at top-left of active card
         painter.setFont(self._font(6.2, bold=True))
         painter.setPen(QColor(3, 97, 144, 175))
+        tag_w = max(30.0 * s, sx - active_left - 14.0 * s)
         painter.drawText(
-            QRectF(active_left + 10.0 * s, cy - mid_half_h + 2.0 * s, 30.0 * s, 12.0 * s),
+            QRectF(active_left + 10.0 * s, cy - mid_half_h + 2.0 * s, tag_w, 12.0 * s),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
             self._playlist_label,
         )

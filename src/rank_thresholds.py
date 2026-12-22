@@ -167,9 +167,29 @@ def load_playlist_thresholds() -> dict[int, tuple[tuple[int, int, int, int], ...
     return out
 
 
+# Fallback threshold mapping for newer competitive extra modes when `thresholds.json`
+# does not yet contain a dedicated table (Quads 4v4 and Heatseeker follow the Extra Modes scale).
+_FALLBACK_THRESHOLD_PLAYLIST: dict[int, int] = {
+    61: 27,
+    63: 27,
+}
+
+
+def resolve_threshold_playlist_id(playlist_id: int) -> int:
+    """Resolve the best available threshold table ID for `playlist_id`."""
+    tables = load_playlist_thresholds()
+    if playlist_id in tables:
+        return playlist_id
+    fallback_id = _FALLBACK_THRESHOLD_PLAYLIST.get(playlist_id)
+    if fallback_id is not None and fallback_id in tables:
+        return fallback_id
+    return 11
+
+
 def _get_rows(playlist_id: int) -> tuple[tuple[int, int, int, int], ...]:
     tables = load_playlist_thresholds()
-    return tables.get(playlist_id) or tables.get(11) or ()
+    resolved = resolve_threshold_playlist_id(playlist_id)
+    return tables.get(resolved) or tables.get(11) or ()
 
 
 def _lookup_entry(playlist_id: int, tier: int, div: int) -> tuple[int, int] | None:
@@ -226,8 +246,7 @@ def compute_rank_progress(
     division: int | None = None,
 ) -> RankProgress:
     """Compute next promotion & previous demotion MMR thresholds and slider ratio."""
-    tables = load_playlist_thresholds()
-    pid = playlist_id if playlist_id in tables else 11
+    pid = resolve_threshold_playlist_id(playlist_id)
 
     use_explicit = False
     cur_tier = RANK_BRONZE_I
