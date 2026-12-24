@@ -849,3 +849,73 @@ def test_stale_launch_log_rollback_after_bridge_reconciliation_is_ignored(tmp_pa
     assert snap_m2_done.matches[1].mmr_after == 1378
     assert snap_m2_done.matches[1].mmr_delta == 9
     db.close()
+
+
+def test_cancelled_match_leaves_zero_trace_and_preserves_restore(tmp_path: Path) -> None:
+    """A cancelled match (not enough players) must not record any match, encounter,
+    or pending state, must suppress stray 0-0 fallbacks, and must keep F10 restore intact."""
+    clock = FakeClock(datetime(2026, 12, 24, 15, 0, 0, tzinfo=timezone.utc))
+    db = TrackerDatabase(tmp_path / "cancelled.db")
+    try:
+        # Prior session with 1 match so F10 restore is initially available on relaunch.
+        mgr = SessionManager(db, clock=clock, start_new_on_init=True)
+        mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1440, timestamp=clock()))
+        mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="PREV-1", timestamp=clock.advance(minutes=1)))
+        mgr.handle_match_ended(
+            MatchEndedEvent(playlist_id=11, result="W", score_for=3, score_against=1, match_guid="PREV-1", timestamp=clock.advance(minutes=5))
+        )
+        mgr.on_game_closed(clock.advance(minutes=1))
+
+        # Relaunch RL -> fresh session with can_restore_previous=True
+        mgr.on_game_launched(clock.advance(minutes=2))
+        mgr.handle_skill_update(SkillUpdateEvent(playlist_id=11, mmr=1440, timestamp=clock.advance(seconds=2)))
+        assert mgr.can_restore_previous is True
+
+        # Match starts, then gets cancelled (not enough players)
+        mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="CANCEL-1", timestamp=clock.advance(seconds=10)))
+        assert mgr.get_snapshot().in_match is True
+
+        snap = mgr.handle_match_cancelled(
+            playlist_id=11,
+            match_guid="CANCEL-1",
+            timestamp=clock.advance(seconds=24),
+        )
+        assert snap.in_match is False
+        assert snap.total_matches == 0
+        assert snap.playlists[11].wins == 0
+        assert snap.playlists[11].losses == 0
+        assert snap.playlists[11].pending_matches == 0
+        assert snap.can_restore_previous is True
+
+        # Stray 0-0 fallback from Launch.log 4 seconds later MUST be ignored
+        snap_after_stray = mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result="L",
+                score_for=0,
+                score_against=0,
+                match_guid="RES-STRAY",
+                timestamp=clock.advance(seconds=4),
+            )
+        )
+        assert snap_after_stray.total_matches == 0
+        assert db.get_all_players_h2h_summary() == []
+
+        # Next real match still records completely normally!
+        mgr.handle_match_started(MatchStartedEvent(playlist_id=11, match_guid="REAL-1", timestamp=clock.advance(seconds=20)))
+        snap_real = mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result="W",
+                score_for=2,
+                score_against=1,
+                match_guid="REAL-1",
+                timestamp=clock.advance(minutes=5),
+            )
+        )
+        assert snap_real.total_matches == 1
+        assert snap_real.matches[0].result == "W"
+        assert snap_real.matches[0].score_for == 2
+        assert snap_real.matches[0].score_against == 1
+    finally:
+        db.close()

@@ -344,3 +344,37 @@ def test_tracker_controller_party_mode_allows_only_psynet_bridge_mmr() -> None:
         ("psynet_bridge", 1412),
         ("psynet_bridge_manual", 1420),
     ]
+
+
+def test_launch_log_ignores_cancelled_match_at_500_0_0_and_keeps_real_forfeit() -> None:
+    from src.models import MatchEndedEvent
+
+    parser = LaunchLogParser()
+
+    # 1) Match cancelled before kickoff (not enough players): stays 5:00 (0-0) then ends 0-0
+    cancelled_lines = [
+        '[0025.00] CheckReservation: Received game server Message.Reservation=((ServerName="EU7-abc",Playlist=11,Region="EU",ReservationID="RES-CANCEL-1"))',
+        "[0033.10] DevOnline: Set rich presence to: Doubles in Urban Central (Night) 5:00 (0 - 0) data: Playlist-11",
+        "[0055.00] DevOnline: Set rich presence to: Doubles in Urban Central (Night) (0 - 0) data: Playlist-11",
+        "[0055.01] Party: Ranked Game Finished",
+        "[0065.00] DevNet: Browse: MENU_Main_p?closed?Name=AlexBalastegui",
+        "[0065.50] DevOnline: Set rich presence to: Main Menu data: Menu",
+    ]
+    events = [ev for ln in cancelled_lines for ev in parser.parse_events(ln)]
+    assert [e for e in events if isinstance(e, MatchEndedEvent)] == []
+    assert parser.pop_pending_cancelled_match() == (11, "RES-CANCEL-1")
+
+    # 2) Real 0-0 forfeit after clock ticked down to 3:30 MUST still emit MatchEndedEvent
+    forfeit_lines = [
+        '[0120.00] CheckReservation: Received game server Message.Reservation=((ServerName="EU7-def",Playlist=11,Region="EU",ReservationID="RES-FF-00"))',
+        "[0128.00] DevOnline: Set rich presence to: Doubles in DFH Stadium 5:00 (0 - 0) data: Playlist-11",
+        "[0218.00] DevOnline: Set rich presence to: Doubles in DFH Stadium 3:30 (0 - 0) data: Playlist-11",
+        "[0220.00] Party: Ranked Game Finished",
+    ]
+    ff_events = [ev for ln in forfeit_lines for ev in parser.parse_events(ln)]
+    ff_ends = [e for e in ff_events if isinstance(e, MatchEndedEvent)]
+    assert len(ff_ends) == 1
+    assert ff_ends[0].playlist_id == 11
+    assert ff_ends[0].result == "L"
+    assert ff_ends[0].score_for == 0
+    assert ff_ends[0].score_against == 0

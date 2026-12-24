@@ -253,6 +253,8 @@ class PlayerRoleStats:
     last_score_for: int | None = None
     last_score_against: int | None = None
     last_played_at: datetime | None = None
+    last_seen_at: datetime | None = None
+    last_seen_matches_ago: int | None = None
     previous_nicknames: tuple[str, ...] = ()
 
     @property

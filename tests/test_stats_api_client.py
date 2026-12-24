@@ -481,3 +481,94 @@ def test_match_destroyed_early_leave_records_ranked_loss_and_guards_canceled_cas
         tracker.process_message({"Event": "MatchDestroyed", "Data": '{"MatchGuid":"NORMAL-1"}'})
         is None
     )
+
+
+def test_cancelled_match_not_enough_players_is_completely_ignored() -> None:
+    """When Rocket League cancels a match (e.g. not enough players -> WinnerTeamNum=-1),
+    StatsAPI must emit NO MatchEndedEvent, NO telemetry, and emit a cancelled signal instead."""
+    # Direct parse_stats_api_message check
+    assert (
+        parse_stats_api_message(
+            {
+                "Event": "MatchEnded",
+                "Data": '{"MatchGuid":"401C98E211F1FFA35CEBEF8190E3C53A","WinnerTeamNum":-1}',
+            },
+            local_player_name="AlexBalastegui",
+        )
+        is None
+    )
+
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalastegui")
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":""}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"401C98E211F1FFA35CEBEF8190E3C53A","PlaylistId":11,'
+                '"Arena":"UF_Night_P","TimeSeconds":300,'
+                '"Teams":[{"TeamNum":0,"Score":0},{"TeamNum":1,"Score":0}],'
+                '"Players":['
+                '{"Name":"AlexBalastegui","PrimaryId":"Steam|76561199047811285|0","TeamNum":0,"Score":0},'
+                '{"Name":"cocolescargo","PrimaryId":"Epic|opp1","TeamNum":1,"Score":0},'
+                '{"Name":"toufir_","PrimaryId":"Epic|opp2","TeamNum":1,"Score":0}'
+                "]}"
+            ),
+        }
+    )
+
+    # Match cancelled because 4th player never joined -> WinnerTeamNum == -1
+    ended = tracker.process_message(
+        {
+            "Event": "MatchEnded",
+            "Data": '{"MatchGuid":"401C98E211F1FFA35CEBEF8190E3C53A","WinnerTeamNum":-1}',
+        }
+    )
+    assert ended is None
+    assert tracker.pop_pending_match_telemetry() is None
+    assert tracker.pop_pending_cancelled_match() == (11, "401C98E211F1FFA35CEBEF8190E3C53A")
+
+    # Subsequent MatchDestroyed must also NOT emit a loss or telemetry
+    assert (
+        tracker.process_message(
+            {"Event": "MatchDestroyed", "Data": '{"MatchGuid":"401C98E211F1FFA35CEBEF8190E3C53A"}'}
+        )
+        is None
+    )
+    assert tracker.pop_pending_match_telemetry() is None
+
+    # UpdateState with IsMatchEnded=True and WinnerTeamNum=-1 is also ignored
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"CANCEL-US"}'})
+    res_us = tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"CANCEL-US","PlaylistId":11,"TimeSeconds":300,'
+                '"IsMatchEnded":true,"WinnerTeamNum":-1,'
+                '"Teams":[{"TeamNum":0,"Score":0},{"TeamNum":1,"Score":0}],'
+                '"Players":[{"Name":"AlexBalastegui","TeamNum":0,"Score":0}]}'
+            ),
+        }
+    )
+    assert res_us is None
+    assert tracker.pop_pending_match_telemetry() is None
+    assert tracker.pop_pending_cancelled_match() == (11, "CANCEL-US")
+
+    # Contrast: a REAL 0-0 forfeit HAS WinnerTeamNum in (0, 1) and MUST still be recorded!
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"FF-00"}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"FF-00","PlaylistId":11,"TimeSeconds":210,'
+                '"Teams":[{"TeamNum":0,"Score":0},{"TeamNum":1,"Score":0}],'
+                '"Players":[{"Name":"AlexBalastegui","TeamNum":0,"Score":80}]}'
+            ),
+        }
+    )
+    real_ff = tracker.process_message(
+        {"Event": "MatchEnded", "Data": '{"MatchGuid":"FF-00","WinnerTeamNum":1}'}
+    )
+    assert isinstance(real_ff, MatchEndedEvent)
+    assert real_ff.result == "L"
+    assert real_ff.score_for == 0
+    assert real_ff.score_against == 0

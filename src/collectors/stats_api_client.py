@@ -189,6 +189,66 @@ def _extract_playlist_id(payload: dict[str, Any]) -> int | None:
     return None
 
 
+def _extract_winner_team(payload: dict[str, Any]) -> int | None:
+    return _coerce_int(
+        payload.get("WinnerTeamNum")
+        if payload.get("WinnerTeamNum") is not None
+        else payload.get("winner_team_num")
+    )
+
+
+def _is_cancelled_match_payload(payload: dict[str, Any]) -> bool:
+    """Return True if a MatchEnded payload indicates a cancelled match (no winner)."""
+    winner_team = _extract_winner_team(payload)
+    if winner_team is not None and winner_team not in (0, 1):
+        return True
+    raw_result = payload.get("result") or payload.get("Result")
+    if isinstance(raw_result, str) and raw_result.strip().lower() in (
+        "cancel",
+        "canceled",
+        "cancelled",
+        "abort",
+        "aborted",
+        "draw",
+        "none",
+    ):
+        return True
+    for bool_key in (
+        "bCancelled",
+        "bCanceled",
+        "IsCancelled",
+        "IsCanceled",
+        "is_cancelled",
+        "is_canceled",
+        "cancelled",
+        "canceled",
+    ):
+        if payload.get(bool_key) is True:
+            return True
+    return False
+
+
+def _has_explicit_match_outcome(payload: dict[str, Any]) -> bool:
+    """Return True if payload explicitly specifies a valid winning team or W/L result."""
+    if _extract_winner_team(payload) in (0, 1):
+        return True
+    raw_result = payload.get("result") or payload.get("Result")
+    if isinstance(raw_result, str) and raw_result.strip().upper() in (
+        "W",
+        "WIN",
+        "VICTORY",
+        "L",
+        "LOSS",
+        "LOSE",
+        "DEFEAT",
+    ):
+        return True
+    for bool_key in ("won", "is_win", "bWon", "victory"):
+        if isinstance(payload.get(bool_key), bool):
+            return True
+    return False
+
+
 def _extract_scores_and_result(
     payload: dict[str, Any],
 ) -> tuple[int, int, MatchResult]:
@@ -326,11 +386,7 @@ def _extract_scores_and_result(
         if isinstance(payload.get(bool_key), bool):
             return final_for, final_against, ("W" if payload[bool_key] else "L")
 
-    winner_team = _coerce_int(
-        payload.get("WinnerTeamNum")
-        if payload.get("WinnerTeamNum") is not None
-        else payload.get("winner_team_num")
-    )
+    winner_team = _extract_winner_team(payload)
     local_team_num = _coerce_int(
         payload.get("local_team")
         if payload.get("local_team") is not None
@@ -338,7 +394,7 @@ def _extract_scores_and_result(
         if payload.get("LocalTeam") is not None
         else payload.get("LocalTeamNum")
     )
-    if winner_team is not None and local_team_num is not None:
+    if winner_team in (0, 1) and local_team_num is not None:
         return final_for, final_against, ("W" if winner_team == local_team_num else "L")
 
     inferred: MatchResult = "W" if final_for > final_against else "L"
@@ -550,6 +606,8 @@ def parse_stats_api_message(
         )
 
     if event_name in _MATCH_END_EVENTS:
+        if _is_cancelled_match_payload(merged):
+            return None
         score_for, score_against, result = _extract_scores_and_result(merged)
         is_mvp = _extract_is_mvp(
             merged,
@@ -591,6 +649,7 @@ class StatsApiSessionTracker:
         self._pending_lobby_roster: LobbyRosterEvent | None = None
         self._kickoff_emitted_guids: set[str] = set()
         self._pending_kickoff_guid: str | None = None
+        self._pending_cancelled_match: tuple[int | None, str] | None = None
         # Personal live-match telemetry (local player ONLY, never rivals)
         self._arena: str = ""
         self._went_overtime: bool = False
@@ -663,6 +722,39 @@ class StatsApiSessionTracker:
         evt = self._pending_match_telemetry
         self._pending_match_telemetry = None
         return evt
+
+    def pop_pending_cancelled_match(self) -> tuple[int | None, str] | None:
+        cancelled = self._pending_cancelled_match
+        self._pending_cancelled_match = None
+        return cancelled
+
+    def _is_cancelled_end(self, payload: dict[str, Any]) -> bool:
+        if _is_cancelled_match_payload(payload):
+            return True
+        if _has_explicit_match_outcome(payload):
+            return False
+        score_for, score_against, _ = _extract_scores_and_result(payload)
+        return score_for == 0 and score_against == 0 and not self._match_started_real_play
+
+    def _handle_cancelled_match(
+        self,
+        *,
+        match_guid: str | None,
+        playlist_id: int | None,
+        reason: str,
+    ) -> None:
+        guid_key = (match_guid or self._current_match_guid or "").strip()
+        if guid_key:
+            self._emitted_end_guids.add(guid_key)
+        pl = playlist_id if playlist_id is not None else self._last_playlist_id
+        self._pending_cancelled_match = (pl, guid_key)
+        get_logger().info(
+            "[StatsAPI] Partido cancelado (%s, pl=%s guid=%s) -> ignorado sin registrar.",
+            reason,
+            pl,
+            guid_key or "-",
+        )
+        self._reset_active_match()
 
     def _is_local_ref(self, ref: Any) -> bool:
         """Return True if a player dict/string reference identifies the local player."""
@@ -1148,6 +1240,13 @@ class StatsApiSessionTracker:
                     synthetic["LocalTeamNum"] = self._local_team_num
                 if self._last_playlist_id is not None and _extract_playlist_id(synthetic) is None:
                     synthetic["PlaylistId"] = self._last_playlist_id
+                if self._is_cancelled_end(synthetic):
+                    self._handle_cancelled_match(
+                        match_guid=self._current_match_guid,
+                        playlist_id=_extract_playlist_id(synthetic),
+                        reason="UpdateState IsMatchEnded sin ganador",
+                    )
+                    return None
                 evt = parse_stats_api_message(
                     synthetic, local_player_name=self._local_player_name
                 )
@@ -1193,6 +1292,24 @@ class StatsApiSessionTracker:
                 enriched["LocalTeamNum"] = self._local_team_num
             if _extract_playlist_id(enriched) is None and self._last_playlist_id is not None:
                 enriched["PlaylistId"] = self._last_playlist_id
+
+            raw_guid = (
+                enriched.get("MatchGuid")
+                or enriched.get("MatchGUID")
+                or enriched.get("match_guid")
+                or enriched.get("match_id")
+            )
+            guid_candidate = str(raw_guid).strip() if raw_guid else self._current_match_guid
+            if guid_candidate is not None and guid_candidate in self._emitted_end_guids:
+                return None
+
+            if self._is_cancelled_end(enriched):
+                self._handle_cancelled_match(
+                    match_guid=guid_candidate,
+                    playlist_id=_extract_playlist_id(enriched),
+                    reason="MatchEnded sin ganador / cancelado",
+                )
+                return None
 
             evt = parse_stats_api_message(enriched, local_player_name=self._local_player_name)
             if isinstance(evt, MatchEndedEvent):
@@ -1282,6 +1399,19 @@ class StatsApiSessionTracker:
                     lobby_players=saved_lobby_players,
                     timestamp=now_ts,
                 )
+            elif (
+                guid_key
+                and guid_key not in self._emitted_end_guids
+                and not had_real_play
+                and playlist_id in PLAYLISTS
+            ):
+                self._emitted_end_guids.add(guid_key)
+                self._pending_cancelled_match = (playlist_id, guid_key)
+                get_logger().info(
+                    "[StatsAPI] Partido destruido antes de empezar (pl=%d guid=%s) -> cancelado/ignorado.",
+                    playlist_id,
+                    guid_key,
+                )
 
             self._reset_active_match()
             return abandoned_evt
@@ -1326,6 +1456,7 @@ class StatsApiClientWorker(QObject):
 
     match_started = Signal(object)  # MatchStartedEvent
     match_ended = Signal(object)  # MatchEndedEvent
+    match_cancelled = Signal(object, str)  # (playlist_id | None, match_guid)
     match_destroyed = Signal(str)  # match_guid ("" for offline/freeplay)
     lobby_roster_updated = Signal(object)  # LobbyRosterEvent
     kickoff_started = Signal(str)  # match_guid (countdown finished -> kickoff GO)
@@ -1479,6 +1610,15 @@ class StatsApiClientWorker(QObject):
                         self._seen_debug_events.add(ev_name)
                         print(f"[DEBUG-STATSAPI] {ev_name}: {str(payload)[:400]}", flush=True)
                 event = self._tracker.process_message(payload)
+                cancelled_match = self._tracker.pop_pending_cancelled_match()
+                if cancelled_match is not None:
+                    c_pid, c_guid = cancelled_match
+                    logger.info(
+                        "[StatsAPI] -> MatchCancelled playlist=%s guid=%s",
+                        c_pid,
+                        c_guid,
+                    )
+                    self.match_cancelled.emit(c_pid, c_guid)
                 roster_evt = self._tracker.pop_pending_lobby_roster()
                 if roster_evt is not None:
                     self.lobby_roster_updated.emit(roster_evt)

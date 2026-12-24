@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timezone
 import time
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
@@ -34,10 +35,31 @@ from src.ui.overlay_window import (
 
 COLOR_TEAM_ALLY = "#38BDF8"
 COLOR_TEAM_OPP = "#FB7185"
+RECENT_ENCOUNTER_MATCH_THRESHOLD = 5
+
+
+def format_last_seen_label(stats: PlayerRoleStats) -> tuple[str | None, bool]:
+    """Return (text, is_recent_matches) describing how recently a known player was encountered.
+
+    - 1..5 matches ago -> ("Hace 1 partido" / "Hace N partidos", True)
+    - > 5 matches ago (or count unavailable) -> ("last seen: DD/MM/AAAA", False)
+    """
+    ago = stats.last_seen_matches_ago
+    if ago is not None and 1 <= ago <= RECENT_ENCOUNTER_MATCH_THRESHOLD:
+        unit = "partido" if ago == 1 else "partidos"
+        return f"Hace {ago} {unit}", True
+
+    seen_dt = stats.last_seen_at or stats.last_played_at
+    if seen_dt is None:
+        return None, False
+    local_dt = seen_dt.astimezone() if seen_dt.tzinfo is not None else seen_dt
+    return f"last seen: {local_dt.strftime('%d/%m/%Y')}", False
 
 
 def _sample_preview_roster() -> tuple[list[PlayerRoleStats], list[PlayerRoleStats]]:
     """Sample lobby shown only in F9 edit mode when no live match is active."""
+    ally_dt = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)
+    opp_dt = datetime(2026, 12, 10, 20, 0, tzinfo=timezone.utc)
     teammates = [
         PlayerRoleStats(
             player_id="sample_ally",
@@ -49,6 +71,9 @@ def _sample_preview_roster() -> tuple[list[PlayerRoleStats], list[PlayerRoleStat
             last_result="W",
             last_score_for=3,
             last_score_against=1,
+            last_played_at=ally_dt,
+            last_seen_at=ally_dt,
+            last_seen_matches_ago=2,
         )
     ]
     opponents = [
@@ -62,6 +87,9 @@ def _sample_preview_roster() -> tuple[list[PlayerRoleStats], list[PlayerRoleStat
             last_result="L",
             last_score_for=2,
             last_score_against=3,
+            last_played_at=opp_dt,
+            last_seen_at=opp_dt,
+            last_seen_matches_ago=8,
         ),
         PlayerRoleStats(
             player_id="sample_opp2",
@@ -536,9 +564,13 @@ class LobbyHistoryWindow(QWidget):
 
     def _make_player_row(self, stats: PlayerRoleStats, parent: QWidget) -> QWidget:
         row_widget = QWidget(parent)
-        row = QHBoxLayout(row_widget)
-        row.setContentsMargins(0, 1, 0, 1)
-        row.setSpacing(self._px(8, minimum=5))
+        wrapper = QVBoxLayout(row_widget)
+        wrapper.setContentsMargins(0, 1, 0, 1)
+        wrapper.setSpacing(self._px(1, minimum=1))
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(self._px(8, minimum=5))
 
         nick = stats.nickname
         if len(nick) > 18:
@@ -546,43 +578,61 @@ class LobbyHistoryWindow(QWidget):
         name_lbl = QLabel(nick, row_widget)
         name_lbl.setFont(self._ui_font(8.8, bold=True))
         name_lbl.setStyleSheet(f"color: {COLOR_TEXT_PRIMARY};")
-        row.addWidget(name_lbl, 1)
+        top_row.addWidget(name_lbl, 1)
 
         if stats.encounters <= 0:
             stat_lbl = QLabel("Nuevo", row_widget)
             stat_lbl.setFont(self._mono_font(8.2))
             stat_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
-            row.addWidget(stat_lbl, 0)
-        else:
-            wr = stats.win_rate
-            wr_txt = f" ({wr:.0f}%)" if wr is not None else ""
-            if wr is not None and wr > 50.0:
-                color = COLOR_POSITIVE
-            elif wr is not None and wr < 50.0:
-                color = COLOR_NEGATIVE
-            else:
-                color = COLOR_TEXT_SECONDARY
+            top_row.addWidget(stat_lbl, 0)
+            wrapper.addLayout(top_row)
+            return row_widget
 
-            record_lbl = QLabel(
-                f"{stats.encounters}x · {stats.wins}W-{stats.losses}L{wr_txt}",
+        wr = stats.win_rate
+        wr_txt = f" ({wr:.0f}%)" if wr is not None else ""
+        if wr is not None and wr > 50.0:
+            color = COLOR_POSITIVE
+        elif wr is not None and wr < 50.0:
+            color = COLOR_NEGATIVE
+        else:
+            color = COLOR_TEXT_SECONDARY
+
+        record_lbl = QLabel(
+            f"{stats.encounters}x · {stats.wins}W-{stats.losses}L{wr_txt}",
+            row_widget,
+        )
+        record_lbl.setFont(self._mono_font(8.2, bold=True))
+        record_lbl.setStyleSheet(f"color: {color};")
+        top_row.addWidget(record_lbl, 0)
+
+        if (
+            stats.last_result is not None
+            and stats.last_score_for is not None
+            and stats.last_score_against is not None
+        ):
+            last_lbl = QLabel(
+                f"{stats.last_result} {stats.last_score_for}-{stats.last_score_against}",
                 row_widget,
             )
-            record_lbl.setFont(self._mono_font(8.2, bold=True))
-            record_lbl.setStyleSheet(f"color: {color};")
-            row.addWidget(record_lbl, 0)
+            last_lbl.setFont(self._mono_font(7.6))
+            last_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
+            top_row.addWidget(last_lbl, 0)
 
-            if (
-                stats.last_result is not None
-                and stats.last_score_for is not None
-                and stats.last_score_against is not None
-            ):
-                last_lbl = QLabel(
-                    f"{stats.last_result} {stats.last_score_for}-{stats.last_score_against}",
-                    row_widget,
-                )
-                last_lbl.setFont(self._mono_font(7.6))
-                last_lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED};")
-                row.addWidget(last_lbl, 0)
+        wrapper.addLayout(top_row)
+
+        recency_text, is_recent = format_last_seen_label(stats)
+        if recency_text:
+            recency_row = QHBoxLayout()
+            recency_row.setContentsMargins(0, 0, 0, 0)
+            recency_row.setSpacing(0)
+            recency_row.addStretch(1)
+            recency_lbl = QLabel(recency_text, row_widget)
+            recency_lbl.setObjectName("lastSeenLabel")
+            recency_lbl.setFont(self._mono_font(7.4))
+            recency_color = COLOR_TEXT_SECONDARY if is_recent else COLOR_TEXT_MUTED
+            recency_lbl.setStyleSheet(f"color: {recency_color};")
+            recency_row.addWidget(recency_lbl, 0)
+            wrapper.addLayout(recency_row)
 
         return row_widget
 

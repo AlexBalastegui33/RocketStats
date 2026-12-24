@@ -448,6 +448,7 @@ class TrackerController(QObject):
         log_worker.live_score_updated.connect(self._handle_live_score_update)
         log_worker.match_started.connect(self._handle_match_started)
         log_worker.match_ended.connect(self._handle_match_ended)
+        log_worker.match_cancelled.connect(self._handle_match_cancelled)
         log_worker.training_state_changed.connect(self._handle_training_state)
         log_worker.searching_state_changed.connect(self._handle_searching_state)
         log_worker.party_state_changed.connect(self._handle_party_state)
@@ -475,6 +476,7 @@ class TrackerController(QObject):
         api_thread.started.connect(api_worker.run)
         api_worker.match_started.connect(self._handle_match_started)
         api_worker.match_ended.connect(self._handle_match_ended)
+        api_worker.match_cancelled.connect(self._handle_match_cancelled)
         api_worker.match_destroyed.connect(self._handle_match_destroyed)
         api_worker.lobby_roster_updated.connect(self._handle_lobby_roster_updated)
         api_worker.kickoff_started.connect(self._handle_kickoff_started)
@@ -605,6 +607,7 @@ class TrackerController(QObject):
                 p.player_id,
                 "teammate",
                 fallback_nickname=p.nickname,
+                exclude_match_guid=event.match_guid,
             )
             for p in event.teammates
         ]
@@ -613,6 +616,7 @@ class TrackerController(QObject):
                 p.player_id,
                 "opponent",
                 fallback_nickname=p.nickname,
+                exclude_match_guid=event.match_guid,
             )
             for p in event.opponents
         ]
@@ -693,6 +697,19 @@ class TrackerController(QObject):
         self._rank_overlay.set_searching(False)
         self._rank_overlay.set_post_match(False)
         self._session.handle_match_started(event)
+
+    def _handle_match_cancelled(self, playlist_id: object, match_guid: str) -> None:
+        """Cleanly discard a cancelled match (e.g. not enough players) as if it never occurred."""
+        self._cancel_ocr_timers()
+        self._cancel_bridge_post_match_timer()
+        self._rank_overlay.set_post_match(False)
+        self._lobby_hold_watcher.set_active(False)
+        self._lobby_overlay.clear_lobby()
+        pid = playlist_id if isinstance(playlist_id, int) else None
+        self._session.handle_match_cancelled(
+            playlist_id=pid,
+            match_guid=match_guid or None,
+        )
 
     def _handle_match_ended(self, event: MatchEndedEvent) -> None:
         snapshot = self._session.handle_match_ended(event)

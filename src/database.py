@@ -114,6 +114,9 @@ class TrackerDatabase:
                 CREATE INDEX IF NOT EXISTS idx_matches_playlist_status_id
                     ON matches (playlist_id, status, id DESC);
 
+                CREATE INDEX IF NOT EXISTS idx_matches_played_at
+                    ON matches (played_at DESC);
+
                 CREATE INDEX IF NOT EXISTS idx_mmr_history_playlist_time
                     ON mmr_history (playlist_id, recorded_at);
 
@@ -148,6 +151,9 @@ class TrackerDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_encounters_player_relation
                     ON player_encounters (player_id, relation);
+
+                CREATE INDEX IF NOT EXISTS idx_encounters_played_at
+                    ON player_encounters (played_at DESC);
                 """
             )
             # Safe schema migration for databases created before `is_mvp` existed.
@@ -769,41 +775,155 @@ class TrackerDatabase:
             self._conn.commit()
         return inserted
 
+    def _count_matches_since_encounter(
+        self,
+        encounter_row: sqlite3.Row,
+        *,
+        exclude_match_guid: str | None = None,
+    ) -> int:
+        """Return 1-based match distance since `encounter_row` (1 = immediately previous match)."""
+        last_enc_id = int(encounter_row["id"])
+        last_match_id = (
+            int(encounter_row["match_id"]) if encounter_row["match_id"] is not None else None
+        )
+        last_match_guid = str(encounter_row["match_guid"])
+        last_played_at_iso = str(encounter_row["played_at"])
+
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM (
+                SELECT
+                    COALESCE(NULLIF(TRIM(match_guid), ''), 'match:' || id) AS match_key,
+                    MAX(played_at) AS played_at,
+                    MAX(id) AS m_id,
+                    0 AS e_id
+                FROM matches
+                GROUP BY COALESCE(NULLIF(TRIM(match_guid), ''), 'match:' || id)
+                UNION ALL
+                SELECT
+                    e.match_guid AS match_key,
+                    MAX(e.played_at) AS played_at,
+                    0 AS m_id,
+                    MAX(e.id) AS e_id
+                FROM player_encounters e
+                WHERE e.match_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM matches m WHERE m.match_guid = e.match_guid
+                  )
+                GROUP BY e.match_guid
+            ) am
+            WHERE am.match_key != ?
+              AND (? IS NULL OR am.m_id != ?)
+              AND (? IS NULL OR am.match_key != ?)
+              AND (
+                  am.played_at > ?
+                  OR (
+                      am.played_at = ?
+                      AND (
+                          (am.m_id > 0 AND ? IS NOT NULL AND am.m_id > ?)
+                          OR (am.m_id = 0 AND ? IS NULL AND am.e_id > ?)
+                      )
+                  )
+              )
+            """,
+            (
+                last_match_guid,
+                last_match_id,
+                last_match_id,
+                exclude_match_guid,
+                exclude_match_guid,
+                last_played_at_iso,
+                last_played_at_iso,
+                last_match_id,
+                last_match_id,
+                last_match_id,
+                last_enc_id,
+            ),
+        ).fetchone()
+        matches_after = int(row["cnt"] or 0) if row is not None else 0
+        return matches_after + 1
+
     def get_player_role_stats(
         self,
         player_id: str,
         relation: PlayerRelation,
         *,
         fallback_nickname: str = "",
+        exclude_match_guid: str | None = None,
     ) -> PlayerRoleStats:
-        """Return historical W/L and last match for one player strictly in `relation` (teammate/opponent)."""
+        """Return historical W/L, last match in `relation`, and overall recency for one player."""
         pid = player_id.strip()
+        clean_exclude = (exclude_match_guid or "").strip() or None
         with self._lock:
             p_row = self._conn.execute(
                 "SELECT last_nickname, previous_nicknames FROM players WHERE player_id = ?",
                 (pid,),
             ).fetchone()
-            agg = self._conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS cnt,
-                    SUM(CASE WHEN result = 'W' THEN 1 ELSE 0 END) AS wins,
-                    SUM(CASE WHEN result = 'L' THEN 1 ELSE 0 END) AS losses
-                FROM player_encounters
-                WHERE player_id = ? AND relation = ?
-                """,
-                (pid, relation),
-            ).fetchone()
-            last_row = self._conn.execute(
-                """
-                SELECT result, score_for, score_against, played_at
-                FROM player_encounters
-                WHERE player_id = ? AND relation = ?
-                ORDER BY played_at DESC, id DESC
-                LIMIT 1
-                """,
-                (pid, relation),
-            ).fetchone()
+            if clean_exclude is not None:
+                agg = self._conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS cnt,
+                        SUM(CASE WHEN result = 'W' THEN 1 ELSE 0 END) AS wins,
+                        SUM(CASE WHEN result = 'L' THEN 1 ELSE 0 END) AS losses
+                    FROM player_encounters
+                    WHERE player_id = ? AND relation = ? AND match_guid != ?
+                    """,
+                    (pid, relation, clean_exclude),
+                ).fetchone()
+                last_row = self._conn.execute(
+                    """
+                    SELECT result, score_for, score_against, played_at
+                    FROM player_encounters
+                    WHERE player_id = ? AND relation = ? AND match_guid != ?
+                    ORDER BY played_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (pid, relation, clean_exclude),
+                ).fetchone()
+                any_last_row = self._conn.execute(
+                    """
+                    SELECT id, match_id, match_guid, played_at
+                    FROM player_encounters
+                    WHERE player_id = ? AND match_guid != ?
+                    ORDER BY played_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (pid, clean_exclude),
+                ).fetchone()
+            else:
+                agg = self._conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS cnt,
+                        SUM(CASE WHEN result = 'W' THEN 1 ELSE 0 END) AS wins,
+                        SUM(CASE WHEN result = 'L' THEN 1 ELSE 0 END) AS losses
+                    FROM player_encounters
+                    WHERE player_id = ? AND relation = ?
+                    """,
+                    (pid, relation),
+                ).fetchone()
+                last_row = self._conn.execute(
+                    """
+                    SELECT result, score_for, score_against, played_at
+                    FROM player_encounters
+                    WHERE player_id = ? AND relation = ?
+                    ORDER BY played_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (pid, relation),
+                ).fetchone()
+                any_last_row = self._conn.execute(
+                    """
+                    SELECT id, match_id, match_guid, played_at
+                    FROM player_encounters
+                    WHERE player_id = ?
+                    ORDER BY played_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (pid,),
+                ).fetchone()
 
             encounters = int(agg["cnt"] or 0) if agg is not None else 0
             wins = int(agg["wins"] or 0) if agg is not None else 0
@@ -827,6 +947,15 @@ class TrackerDatabase:
                 last_sa = int(last_row["score_against"])
                 last_at = _from_iso(last_row["played_at"])
 
+            last_seen_at: datetime | None = None
+            last_seen_matches_ago: int | None = None
+            if any_last_row is not None:
+                last_seen_at = _from_iso(any_last_row["played_at"])
+                last_seen_matches_ago = self._count_matches_since_encounter(
+                    any_last_row,
+                    exclude_match_guid=clean_exclude,
+                )
+
             return PlayerRoleStats(
                 player_id=pid,
                 nickname=nickname,
@@ -838,6 +967,8 @@ class TrackerDatabase:
                 last_score_for=last_sf,
                 last_score_against=last_sa,
                 last_played_at=last_at,
+                last_seen_at=last_seen_at,
+                last_seen_matches_ago=last_seen_matches_ago,
                 previous_nicknames=prev_nicks,
             )
 

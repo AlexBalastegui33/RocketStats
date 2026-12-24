@@ -92,6 +92,10 @@ class SessionManager:
         # Latest Rich Presence score fallback observed from Launch.log during a match.
         self._last_live_score: LiveScoreEvent | None = None
 
+        # Tracks a recently cancelled match (e.g. not enough players) so stray 0-0 fallbacks
+        # from Launch.log seconds later are suppressed cleanly.
+        self._recent_cancelled_match: tuple[int | None, datetime] | None = None
+
         self._listeners: list[Callable[[SessionSnapshot], None]] = []
 
         now = self._clock()
@@ -181,6 +185,7 @@ class SessionManager:
         self._playlist_start_from_seed = set()
         self._recent_pre_end_skill.clear()
         self._last_live_score = None
+        self._recent_cancelled_match = None
 
         for pid, mmr in previous_mmr.items():
             self._playlist_mmr[pid] = [mmr, mmr]
@@ -339,6 +344,14 @@ class SessionManager:
         """Cache latest Rich Presence score and upgrade recently ended match if final."""
         updated = False
         with self._lock:
+            if (
+                event.is_final
+                and event.score_for == 0
+                and event.score_against == 0
+                and self._recent_cancelled_match is not None
+                and abs(event.timestamp - self._recent_cancelled_match[1]) <= MATCH_DEDUP_WINDOW
+            ):
+                return
             self._last_live_score = event
             if self._current_match_playlist_id is None:
                 self._current_match_playlist_id = event.playlist_id
@@ -411,6 +424,7 @@ class SessionManager:
             self._has_started_first_match = True
             self._restorable_session_id = None
             self._last_live_score = None
+            self._recent_cancelled_match = None
             self._last_activity_at = ts
             if event.playlist_id is not None:
                 self._current_match_playlist_id = event.playlist_id
@@ -424,11 +438,60 @@ class SessionManager:
         self._notify()
         return self.get_snapshot()
 
+    def handle_match_cancelled(
+        self,
+        *,
+        playlist_id: int | None = None,
+        match_guid: str | None = None,
+        timestamp: datetime | None = None,
+    ) -> SessionSnapshot:
+        """Undo transient in-match state when a match is cancelled before starting."""
+        ts = timestamp if timestamp is not None else self._clock()
+        with self._lock:
+            self._in_match = False
+            self._current_match_playlist_id = None
+            self._last_live_score = None
+            self._recent_cancelled_match = (playlist_id, ts)
+            if not self._matches:
+                # As if the cancelled match never happened: preserve F10 session restore.
+                self._has_started_first_match = False
+                self._refresh_restorable_candidate()
+        get_logger().info(
+            "[Session] Partido cancelado ignorado (pl=%s guid=%s) -> estado restaurado como si no hubiera ocurrido.",
+            playlist_id,
+            match_guid,
+        )
+        self._notify()
+        return self.get_snapshot()
+
     def handle_match_ended(self, event: MatchEndedEvent) -> SessionSnapshot:
         """Record a finished match (including MVP flag and instant-leave pending MMR)."""
         ts = event.timestamp
         logger = get_logger()
         with self._lock:
+            # Suppress stray 0-0 MatchEnded fallbacks emitted seconds after an explicit cancellation.
+            if (
+                self._recent_cancelled_match is not None
+                and event.score_for == 0
+                and event.score_against == 0
+                and abs(ts - self._recent_cancelled_match[1]) <= MATCH_DEDUP_WINDOW
+                and (
+                    self._recent_cancelled_match[0] is None
+                    or event.playlist_id is None
+                    or event.playlist_id == self._recent_cancelled_match[0]
+                )
+            ):
+                logger.info(
+                    "[Session] Ignorado MatchEnded 0-0 tras partido cancelado reciente "
+                    "(pl=%s guid=%s).",
+                    event.playlist_id,
+                    event.match_guid,
+                )
+                self._in_match = False
+                self._current_match_playlist_id = None
+                self._last_live_score = None
+                return self.get_snapshot()
+
             # Guard against phantom Free Play / Training / menu disconnects (0-0, no guid, no live score).
             is_empty_event = (
                 event.score_for == 0

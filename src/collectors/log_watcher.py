@@ -19,6 +19,7 @@ from src.collectors.log_patterns import (
     LOCAL_MENU_LOAD_PATTERN,
     LOCAL_PLAYER_ID_PATTERNS,
     LOCAL_PLAYER_NAME_PATTERNS,
+    MATCH_CANCELLED_LOG_PATTERN,
     MATCH_ENDED_LOG_PATTERN,
     MATCHMAKING_CANCEL_PATTERN,
     MATCHMAKING_PARTY_SIZE_PATTERN,
@@ -62,7 +63,13 @@ class _ActiveLogMatch:
     score_for: int = 0
     score_against: int = 0
     seen_presence: bool = False
+    clock_ticked: bool = False
+    cancelled: bool = False
     ended: bool = False
+
+    @property
+    def has_real_play(self) -> bool:
+        return self.clock_ticked or self.score_for > 0 or self.score_against > 0
 
 
 class LaunchLogParser:
@@ -100,6 +107,7 @@ class LaunchLogParser:
         self._created_lobby_uid: str | None = None
         self._party_leader_identity: tuple[str, str] | None = None
         self._is_party_leader_hint: bool = True
+        self._pending_cancelled_match: tuple[int | None, str] | None = None
 
     @property
     def last_playlist_id(self) -> int | None:
@@ -172,6 +180,12 @@ class LaunchLogParser:
         self._active_match = None
         self._in_training = False
         self._is_searching = False
+        self._pending_cancelled_match = None
+
+    def pop_pending_cancelled_match(self) -> tuple[int | None, str] | None:
+        cancelled = self._pending_cancelled_match
+        self._pending_cancelled_match = None
+        return cancelled
 
     def _update_party_state(self, cleaned: str) -> None:
         """Track party membership, size, and leader directly from Launch.log Party: lines."""
@@ -350,7 +364,9 @@ class LaunchLogParser:
                     and self._active_match.reservation_id != res_id
                     and self._active_match.seen_presence
                 ):
-                    events.append(self._finalize_active_match())
+                    finalized = self._finalize_active_match()
+                    if finalized is not None:
+                        events.append(finalized)
 
                 if (
                     self._active_match is None
@@ -371,6 +387,7 @@ class LaunchLogParser:
             return events
 
         # Rich Presence live / final scores.
+        in_match_presence = RICH_PRESENCE_IN_MATCH_PATTERN.search(cleaned)
         score_event = self.parse_live_score(cleaned)
         if score_event is not None:
             events.append(score_event)
@@ -378,12 +395,20 @@ class LaunchLogParser:
                 self._in_training = False
                 if not score_event.is_final:
                     self._is_searching = False
+                    clock_ticked = False
+                    if in_match_presence is not None:
+                        clock_sec = (
+                            int(in_match_presence.group("clock_min")) * 60
+                            + int(in_match_presence.group("clock_sec"))
+                        )
+                        clock_ticked = clock_sec < 300
                     if self._active_match is None or self._active_match.ended:
                         self._active_match = _ActiveLogMatch(
                             playlist_id=score_event.playlist_id,
                             score_for=score_event.score_for,
                             score_against=score_event.score_against,
                             seen_presence=True,
+                            clock_ticked=clock_ticked,
                         )
                         events.append(
                             MatchStartedEvent(
@@ -396,19 +421,37 @@ class LaunchLogParser:
                         self._active_match.score_for = score_event.score_for
                         self._active_match.score_against = score_event.score_against
                         self._active_match.seen_presence = True
+                        if clock_ticked:
+                            self._active_match.clock_ticked = True
                 elif self._active_match is not None:
                     self._active_match.score_for = score_event.score_for
                     self._active_match.score_against = score_event.score_against
             return events
 
+        # Explicit match cancellation in Launch.log (e.g. Not Enough Players).
+        if MATCH_CANCELLED_LOG_PATTERN.search(cleaned):
+            if self._active_match is not None and not self._active_match.ended:
+                self._active_match.cancelled = True
+                self._active_match.ended = True
+                self._pending_cancelled_match = (
+                    self._active_match.playlist_id,
+                    self._active_match.match_guid or self._active_match.reservation_id or "",
+                )
+            return events
+
         # Normal match end in Launch.log (`Party: Ranked Game Finished` / `ScriptLog: Match Ended`).
         if MATCH_ENDED_LOG_PATTERN.search(cleaned):
-            if (
-                self._active_match is not None
-                and not self._active_match.ended
-                and self._active_match.seen_presence
-            ):
-                events.append(self._finalize_active_match())
+            if self._active_match is not None and not self._active_match.ended:
+                if self._active_match.seen_presence:
+                    finalized = self._finalize_active_match()
+                    if finalized is not None:
+                        events.append(finalized)
+                else:
+                    self._active_match.ended = True
+                    self._pending_cancelled_match = (
+                        self._active_match.playlist_id,
+                        self._active_match.match_guid or self._active_match.reservation_id or "",
+                    )
             return events
 
         # Early forfeit / instant leave disconnect or return to Main Menu / Training.
@@ -420,12 +463,17 @@ class LaunchLogParser:
                 self._in_training = True
             elif is_local_menu or "main menu" in cleaned.lower():
                 self._in_training = False
-            if (
-                self._active_match is not None
-                and not self._active_match.ended
-                and self._active_match.seen_presence
-            ):
-                events.append(self._finalize_active_match())
+            if self._active_match is not None and not self._active_match.ended:
+                if self._active_match.seen_presence:
+                    finalized = self._finalize_active_match()
+                    if finalized is not None:
+                        events.append(finalized)
+                else:
+                    self._active_match.ended = True
+                    self._pending_cancelled_match = (
+                        self._active_match.playlist_id,
+                        self._active_match.match_guid or self._active_match.reservation_id or "",
+                    )
             if is_local_menu or is_rich_menu:
                 self._active_match = None
                 self._menu_entered_count += 1
@@ -433,10 +481,16 @@ class LaunchLogParser:
 
         return events
 
-    def _finalize_active_match(self) -> MatchEndedEvent:
+    def _finalize_active_match(self) -> MatchEndedEvent | None:
         assert self._active_match is not None
         active = self._active_match
         active.ended = True
+        if active.cancelled or not active.has_real_play:
+            self._pending_cancelled_match = (
+                active.playlist_id,
+                active.match_guid or active.reservation_id or "",
+            )
+            return None
         result: MatchResult = "W" if active.score_for > active.score_against else "L"
         return MatchEndedEvent(
             playlist_id=active.playlist_id,
@@ -657,6 +711,7 @@ class LogWatcherWorker(QObject):
     live_score_updated = Signal(object)  # LiveScoreEvent
     match_started = Signal(object)  # MatchStartedEvent
     match_ended = Signal(object)  # MatchEndedEvent
+    match_cancelled = Signal(object, str)  # (playlist_id | None, match_guid)
     training_state_changed = Signal(bool)
     searching_state_changed = Signal(bool)
     party_state_changed = Signal(bool, int, bool)  # (in_party, party_size, is_party_leader)
@@ -726,6 +781,7 @@ class LogWatcherWorker(QObject):
                 self.player_id_detected.emit(*self._emitted_player_identity)
             # Sync menu counter after historical seed so old Main Menu lines don't fire on live tail.
             self._emitted_menu_count = self._parser.menu_entered_count
+            self._parser.pop_pending_cancelled_match()
             if log_is_fresh:
                 if self._parser.party_state != self._emitted_party_state:
                     self._emitted_party_state = self._parser.party_state
@@ -804,6 +860,15 @@ class LogWatcherWorker(QObject):
                             ev.match_guid,
                         )
                         self.match_ended.emit(ev)
+                cancelled_match = self._parser.pop_pending_cancelled_match()
+                if cancelled_match is not None:
+                    c_pid, c_guid = cancelled_match
+                    logger.info(
+                        "[LogWatcher] MatchCancelled playlist=%s guid=%s",
+                        c_pid,
+                        c_guid,
+                    )
+                    self.match_cancelled.emit(c_pid, c_guid)
                 if self._parser.in_training != self._emitted_training_state:
                     self._emitted_training_state = self._parser.in_training
                     logger.info("[LogWatcher] TrainingState=%s", self._emitted_training_state)

@@ -10,7 +10,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from src.collectors.stats_api_client import StatsApiSessionTracker
 from src.config import AppConfig, load_config, save_config
@@ -18,7 +18,7 @@ from src.database import TrackerDatabase
 from src.models import LobbyPlayerInfo, MatchEndedEvent, PlayerRoleStats
 from src.session_manager import SessionManager
 from src.ui.dashboard_window import DashboardWindow
-from src.ui.lobby_history_window import LobbyHistoryWindow
+from src.ui.lobby_history_window import LobbyHistoryWindow, format_last_seen_label
 
 
 @pytest.fixture(scope="module")
@@ -365,3 +365,177 @@ def test_config_persists_lobby_overlay_options(tmp_path: Path) -> None:
     assert loaded.lobby_overlay_scale == pytest.approx(1.15)
     assert loaded.overlay_lobby_visible is False
     assert loaded.lobby_only_if_known is True
+
+
+# ---- 7. Recency ("Hace N partido(s)" / "last seen: DD/MM/AAAA") DB & UI ----
+def test_db_last_seen_matches_ago_counts_matches_with_and_without_encounters(
+    tmp_path: Path,
+) -> None:
+    db = TrackerDatabase(tmp_path / "tracker.db")
+    try:
+        t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        mgr = SessionManager(db, clock=lambda: t0, start_new_on_init=True)
+
+        rival_a = LobbyPlayerInfo("Steam|76561198000000021|0", "RivalA", "opponent", "Steam")
+        rival_b = LobbyPlayerInfo("Epic|rival_b", "RivalB", "opponent", "Epic")
+        other = LobbyPlayerInfo("Epic|other_p", "OtroJugador", "opponent", "Epic")
+
+        # Match 1: met RivalA and RivalB
+        mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result="W",
+                score_for=3,
+                score_against=1,
+                match_guid="M-1",
+                timestamp=t0,
+                lobby_players=(rival_a, rival_b),
+            )
+        )
+        stats_a_after_1 = db.get_player_role_stats(rival_a.player_id, "opponent")
+        assert stats_a_after_1.last_seen_matches_ago == 1
+        assert stats_a_after_1.last_seen_at == t0
+
+        # Match 2: played WITHOUT lobby_players (e.g. Launch.log fallback, only in `matches`)
+        mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result="L",
+                score_for=1,
+                score_against=2,
+                match_guid=None,
+                timestamp=t0 + timedelta(minutes=8),
+                lobby_players=(),
+            )
+        )
+        assert db.get_player_role_stats(rival_a.player_id, "opponent").last_seen_matches_ago == 2
+
+        # Matches 3, 4, 5: played against other players
+        for idx in (3, 4, 5):
+            mgr.handle_match_ended(
+                MatchEndedEvent(
+                    playlist_id=11,
+                    result="W",
+                    score_for=2,
+                    score_against=0,
+                    match_guid=f"M-{idx}",
+                    timestamp=t0 + timedelta(minutes=8 * idx),
+                    lobby_players=(other,),
+                )
+            )
+        # After 5 matches total, RivalA from Match 1 was 5 matches ago
+        assert db.get_player_role_stats(rival_a.player_id, "opponent").last_seen_matches_ago == 5
+
+        # Match 6: RivalB shows up as a teammate now; RivalA is now 6 matches ago (> 5)
+        rival_b_as_mate = LobbyPlayerInfo("Epic|rival_b", "RivalB", "teammate", "Epic")
+        mgr.handle_match_ended(
+            MatchEndedEvent(
+                playlist_id=11,
+                result="W",
+                score_for=4,
+                score_against=2,
+                match_guid="M-6",
+                timestamp=t0 + timedelta(minutes=48),
+                lobby_players=(rival_b_as_mate,),
+            )
+        )
+        stats_a_after_6 = db.get_player_role_stats(rival_a.player_id, "opponent")
+        assert stats_a_after_6.last_seen_matches_ago == 6
+        assert stats_a_after_6.last_seen_at == t0
+
+        # RivalB was met in Match 6 (as teammate), so even when queried as opponent,
+        # overall last seen is 1 match ago; excluding M-6 falls back to Match 1 (5 matches ago).
+        stats_b_opp = db.get_player_role_stats(rival_b.player_id, "opponent")
+        assert stats_b_opp.encounters == 1
+        assert stats_b_opp.last_seen_matches_ago == 1
+
+        stats_b_excl = db.get_player_role_stats(
+            rival_b.player_id, "opponent", exclude_match_guid="M-6"
+        )
+        assert stats_b_excl.last_seen_matches_ago == 5
+    finally:
+        db.close()
+
+
+def test_format_last_seen_label_and_lobby_overlay_renders_recency(qapp: QApplication) -> None:
+    del qapp
+    old_dt = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    expected_old_date = old_dt.astimezone().strftime("%d/%m/%Y")
+
+    one_ago = PlayerRoleStats(
+        "Epic|p1",
+        "Reciente1",
+        "teammate",
+        encounters=2,
+        wins=2,
+        losses=0,
+        last_result="W",
+        last_score_for=3,
+        last_score_against=1,
+        last_played_at=old_dt,
+        last_seen_at=old_dt,
+        last_seen_matches_ago=1,
+    )
+    five_ago = PlayerRoleStats(
+        "Epic|p5",
+        "Reciente5",
+        "opponent",
+        encounters=3,
+        wins=1,
+        losses=2,
+        last_result="L",
+        last_score_for=1,
+        last_score_against=2,
+        last_played_at=old_dt,
+        last_seen_at=old_dt,
+        last_seen_matches_ago=5,
+    )
+    six_ago = PlayerRoleStats(
+        "Epic|p6",
+        "Antiguo6",
+        "opponent",
+        encounters=4,
+        wins=2,
+        losses=2,
+        last_result="W",
+        last_score_for=2,
+        last_score_against=1,
+        last_played_at=old_dt,
+        last_seen_at=old_dt,
+        last_seen_matches_ago=6,
+    )
+    new_player = PlayerRoleStats("Epic|new", "JugadorNuevo", "opponent", 0, 0, 0)
+
+    assert format_last_seen_label(one_ago) == ("Hace 1 partido", True)
+    assert format_last_seen_label(five_ago) == ("Hace 5 partidos", True)
+    assert format_last_seen_label(six_ago) == (f"last seen: {expected_old_date}", False)
+
+    win = LobbyHistoryWindow(locked=True, user_visible=True, only_if_known=False)
+    win.set_game_active(True)
+    try:
+        win.show_lobby(
+            match_guid="G-REC",
+            playlist_label="2v2",
+            teammates=[one_ago],
+            opponents=[five_ago, six_ago, new_player],
+        )
+
+        ally_row = win._ally_rows_container.itemAt(0).widget()
+        assert ally_row is not None
+        ally_seen = ally_row.findChild(QLabel, "lastSeenLabel")
+        assert ally_seen is not None
+        assert ally_seen.text() == "Hace 1 partido"
+
+        opp_rows = [
+            win._opp_rows_container.itemAt(i).widget()
+            for i in range(win._opp_rows_container.count())
+        ]
+        assert len(opp_rows) == 3
+        seen_0 = opp_rows[0].findChild(QLabel, "lastSeenLabel")
+        seen_1 = opp_rows[1].findChild(QLabel, "lastSeenLabel")
+        seen_2 = opp_rows[2].findChild(QLabel, "lastSeenLabel")
+        assert seen_0 is not None and seen_0.text() == "Hace 5 partidos"
+        assert seen_1 is not None and seen_1.text() == f"last seen: {expected_old_date}"
+        assert seen_2 is None
+    finally:
+        win.close()

@@ -134,7 +134,7 @@ PLAYLIST_CONTEXT_PATTERN: re.Pattern[str] = re.compile(
 #      [1416.07] DevOnline: Set rich presence to: Doubles in DFH Stadium (Day) (4 - 0) data: Playlist-11
 RICH_PRESENCE_IN_MATCH_PATTERN: re.Pattern[str] = re.compile(
     r"""(?ix)
-    Set\s+rich\s+presence\s+to:.*?\b\d+:\d+\s+\((?P<score_for>\d+)\s*-\s*(?P<score_against>\d+)\)\s+data:\s*Playlist-(?P<playlist>\d+)
+    Set\s+rich\s+presence\s+to:.*?\b(?P<clock_min>\d+):(?P<clock_sec>\d+)\s+\((?P<score_for>\d+)\s*-\s*(?P<score_against>\d+)\)\s+data:\s*Playlist-(?P<playlist>\d+)
     """
 )
 
@@ -160,6 +160,17 @@ RESERVATION_JOIN_PATTERN: re.Pattern[str] = re.compile(
 MATCH_ENDED_LOG_PATTERN: re.Pattern[str] = re.compile(
     r"""(?ix)
     (?:Party:\s*Ranked\s+Game\s+Finished|ScriptLog:\s*Match\s+Ended\b)
+    """
+)
+
+MATCH_CANCELLED_LOG_PATTERN: re.Pattern[str] = re.compile(
+    r"""(?ix)
+    (?:
+        Not\s*Enough\s*Players
+        | Match\s*Cancel(?:l)?ed
+        | GameEvent_.*CancelMatch
+        | \bCancelMatch\b
+    )
     """
 )
 
