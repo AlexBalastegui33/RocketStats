@@ -215,6 +215,7 @@ class MatchStartedEvent:
 
     playlist_id: int | None = None
     match_guid: str | None = None
+    is_reservation: bool = False
     timestamp: datetime = field(default_factory=utc_now)
 
 

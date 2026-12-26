@@ -378,3 +378,33 @@ def test_launch_log_ignores_cancelled_match_at_500_0_0_and_keeps_real_forfeit() 
     assert ff_ends[0].result == "L"
     assert ff_ends[0].score_for == 0
     assert ff_ends[0].score_against == 0
+
+
+def test_play_again_reservation_does_not_emit_false_match_cancelled_and_ignores_ltm_skill() -> None:
+    from src.models import MatchStartedEvent, SkillUpdateEvent
+
+    parser = LaunchLogParser()
+
+    # Non-competitive playlist (e.g. LTM playlist 94) must NOT emit SkillUpdateEvent
+    ltm_events = [
+        ev
+        for ln in (
+            "[0010.00] Matchmaking: Pre-divide PartyLeaderMMR: 42.6264",
+            "[0010.01] Matchmaking: StartMatchmaking at 2026-12-26 00:10:30 in EU5 for playlists 94 on game server ",
+        )
+        for ev in parser.parse_events(ln)
+    ]
+    assert [e for e in ltm_events if isinstance(e, SkillUpdateEvent)] == []
+
+    # Post-match Play Again: CheckReservation for next match arrives BEFORE ClearRankedReconnect
+    # of the previous match. Must emit is_reservation=True and MUST NOT emit a false MatchCancelled!
+    lines = [
+        '[0100.00] CheckReservation: Received game server Message.Reservation=((ServerName="EU7-next",Playlist=13,Region="EU",ReservationID="RES-NEXT-3V3"))',
+        "[0102.00] DevOnline: Set rich presence to: Standard in Utopia Coliseum (1 - 3) data: Playlist-13",
+        "[0102.01] RankedReconnect: RankedReconnectSave_TA_0.ClearRankedReconnect()",
+    ]
+    evts = [ev for ln in lines for ev in parser.parse_events(ln)]
+    starts = [e for e in evts if isinstance(e, MatchStartedEvent)]
+    assert len(starts) == 1
+    assert starts[0].is_reservation is True
+    assert parser.pop_pending_cancelled_match() is None

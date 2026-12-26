@@ -574,6 +574,7 @@ class RankViewerWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         if self._locked:
             flags |= Qt.WindowType.WindowTransparentForInput
@@ -699,6 +700,10 @@ class RankViewerWindow(QWidget):
     @property
     def is_user_visible(self) -> bool:
         return self._user_visible
+
+    @property
+    def is_post_match(self) -> bool:
+        return self._is_post_match
 
     def set_user_visible(self, visible: bool, *, emit: bool = False) -> None:
         new_state = bool(visible)

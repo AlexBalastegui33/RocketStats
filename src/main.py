@@ -692,6 +692,12 @@ class TrackerController(QObject):
                     self._start_bridge_post_match_timer(4000)
 
     def _handle_match_started(self, event: MatchStartedEvent) -> None:
+        # While still sitting on the previous match's post-match screen (e.g. after pressing
+        # "Play Again"), Launch.log reserves the next server 4-40s BEFORE MatchDestroyed actually
+        # leaves the scoreboard. Keep the post-match Rank overlay & OCR active until we leave!
+        if event.is_reservation and self._rank_overlay.is_post_match:
+            self._rank_overlay.set_searching(False)
+            return
         self._cancel_ocr_timers()
         self._last_match_destroyed_monotonic = 0.0
         self._rank_overlay.set_searching(False)
@@ -701,7 +707,10 @@ class TrackerController(QObject):
     def _handle_match_cancelled(self, playlist_id: object, match_guid: str) -> None:
         """Cleanly discard a cancelled match (e.g. not enough players) as if it never occurred."""
         self._cancel_ocr_timers()
-        self._cancel_bridge_post_match_timer()
+        # Never cancel a pending post-match MMR lookup belonging to a previous finished match.
+        snap = self._session.get_snapshot()
+        if self._pending_playlist_id(snap) is None:
+            self._cancel_bridge_post_match_timer()
         self._rank_overlay.set_post_match(False)
         self._lobby_hold_watcher.set_active(False)
         self._lobby_overlay.clear_lobby()
@@ -763,9 +772,9 @@ class TrackerController(QObject):
 
     @staticmethod
     def _pending_playlist_id(snapshot: SessionSnapshot) -> int | None:
-        """Return the playlist_id of the most recent pending match, if any."""
+        """Return the playlist_id of the most recent pending competitive match, if any."""
         for match in reversed(snapshot.matches):
-            if match.is_pending:
+            if match.is_pending and match.playlist_id in PLAYLISTS:
                 return match.playlist_id
         return None
 
@@ -1283,6 +1292,7 @@ class TrackerController(QObject):
             )
             self._dashboard = DashboardWindow(
                 self._db,
+                telemetry_db=self._telemetry_db,
                 initial_playlist_id=initial_pid,
                 player_name=self._config.local_player_name,
                 lobby_hold_binding=self._config.lobby_hold_binding,

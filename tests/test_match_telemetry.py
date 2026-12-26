@@ -320,3 +320,191 @@ def test_config_persists_telemetry_db_path(tmp_path: Path) -> None:
     loaded = load_config(cfg_path)
     assert loaded.telemetry_db_path == "data/custom_telemetry.db"
     assert loaded.resolve_telemetry_db_path(tmp_path) == tmp_path / "data" / "custom_telemetry.db"
+
+
+def test_stats_api_deduplicates_zero_speed_ghost_goal_scored() -> None:
+    """Rocket League emits a second dummy GoalScored (GoalSpeed=0.0) at the same clock_seconds;
+    goals_timeline must record only the real goal, not 2x goals."""
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalas")
+    tracker.process_message({"Event": "MatchCreated", "Data": {"MatchGuid": "G-GHOST"}})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-GHOST",
+                "PlaylistId": 13,
+                "TimeSeconds": 222,
+                "bOvertime": False,
+                "Teams": [{"Score": 0}, {"Score": 0}],
+                "Players": [
+                    {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 1, "Score": 100, "Goals": 1}
+                ],
+            },
+        }
+    )
+    # Real GoalScored
+    tracker.process_message(
+        {
+            "Event": "GoalScored",
+            "Data": {
+                "MatchGuid": "G-GHOST",
+                "Scorer": {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 1},
+                "GoalSpeed": 92.3,
+            },
+        }
+    )
+    # Duplicate ghost GoalScored at the same clock=222 with GoalSpeed=0.0
+    tracker.process_message(
+        {
+            "Event": "GoalScored",
+            "Data": {
+                "MatchGuid": "G-GHOST",
+                "ScorerTeamNum": 0,
+                "GoalSpeed": 0.0,
+            },
+        }
+    )
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-GHOST",
+                "PlaylistId": 13,
+                "TimeSeconds": 0,
+                "bOvertime": False,
+                "Teams": [{"Score": 0}, {"Score": 1}],
+                "Players": [
+                    {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 1, "Score": 372, "Goals": 1}
+                ],
+            },
+        }
+    )
+    ended = tracker.process_message(
+        {"Event": "MatchEnded", "Data": {"MatchGuid": "G-GHOST", "WinnerTeamNum": 1}}
+    )
+    assert ended is not None
+    tel = tracker.pop_pending_match_telemetry()
+    assert tel is not None
+    assert len(tel.goals_timeline) == 1
+    assert tel.goals_timeline[0].is_for_us is True
+    assert tel.goals_timeline[0].goal_speed == pytest.approx(92.3)
+
+
+def test_stats_api_deduplicates_update_state_and_goal_scored_race() -> None:
+    """When UpdateState increments score milliseconds before GoalScored (or 1s after),
+    the same goal must be upgraded in-place rather than counted twice."""
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalas")
+    tracker.process_message({"Event": "MatchCreated", "Data": {"MatchGuid": "G-RACE"}})
+    # 1) UpdateState increments 0-0 -> 1-0 BEFORE GoalScored arrives at clock=265
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-RACE",
+                "PlaylistId": 11,
+                "TimeSeconds": 265,
+                "bOvertime": False,
+                "Teams": [{"Score": 1}, {"Score": 0}],
+                "Players": [
+                    {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 0, "Score": 100, "Goals": 1}
+                ],
+            },
+        }
+    )
+    # GoalScored arrives right after at clock=265 with speed 89.46
+    tracker.process_message(
+        {
+            "Event": "GoalScored",
+            "Data": {
+                "MatchGuid": "G-RACE",
+                "Scorer": {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 0},
+                "GoalSpeed": 89.46,
+            },
+        }
+    )
+    # Goal replay ends -> back to kickoff before Goal #2
+    tracker.process_message({"Event": "GoalReplayEnd", "Data": {"MatchGuid": "G-RACE"}})
+
+    # 2) Goal #2: GoalScored arrives FIRST at clock=1 (0:01), then UpdateState at clock=1
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-RACE",
+                "PlaylistId": 11,
+                "TimeSeconds": 1,
+                "bOvertime": False,
+                "Teams": [{"Score": 1}, {"Score": 0}],
+                "Players": [
+                    {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 0, "Score": 200, "Goals": 2}
+                ],
+            },
+        }
+    )
+    tracker.process_message(
+        {
+            "Event": "GoalScored",
+            "Data": {
+                "MatchGuid": "G-RACE",
+                "Scorer": {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 0},
+                "GoalSpeed": 83.95,
+            },
+        }
+    )
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-RACE",
+                "PlaylistId": 11,
+                "TimeSeconds": 1,
+                "bOvertime": False,
+                "Teams": [{"Score": 2}, {"Score": 0}],
+                "Players": [
+                    {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 0, "Score": 200, "Goals": 2}
+                ],
+            },
+        }
+    )
+    # Goal replay ends -> kickoff with 0:01 left -> zero-second keep-up goal at 0:00!
+    tracker.process_message({"Event": "GoalReplayEnd", "Data": {"MatchGuid": "G-RACE"}})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": {
+                "MatchGuid": "G-RACE",
+                "PlaylistId": 11,
+                "TimeSeconds": 0,
+                "bOvertime": False,
+                "Teams": [{"Score": 3}, {"Score": 0}],
+                "Players": [
+                    {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 0, "Score": 300, "Goals": 3}
+                ],
+            },
+        }
+    )
+    tracker.process_message(
+        {
+            "Event": "GoalScored",
+            "Data": {
+                "MatchGuid": "G-RACE",
+                "Scorer": {"Name": "AlexBalas", "PrimaryId": "Steam|1|0", "TeamNum": 0},
+                "GoalSpeed": 101.2,
+            },
+        }
+    )
+    ended = tracker.process_message(
+        {"Event": "MatchEnded", "Data": {"MatchGuid": "G-RACE", "WinnerTeamNum": 0}}
+    )
+    assert ended is not None
+    tel = tracker.pop_pending_match_telemetry()
+    assert tel is not None
+    assert len(tel.goals_timeline) == 3
+    assert tel.goals_timeline[0].goal_speed == pytest.approx(89.46)
+    assert tel.goals_timeline[0].score_for_after == 1
+    assert tel.goals_timeline[1].goal_speed == pytest.approx(83.95)
+    assert tel.goals_timeline[1].clock_seconds == 1.0
+    assert tel.goals_timeline[1].score_for_after == 2
+    assert tel.goals_timeline[2].goal_speed == pytest.approx(101.2)
+    assert tel.goals_timeline[2].clock_seconds == 0.0
+    assert tel.goals_timeline[2].score_for_after == 3

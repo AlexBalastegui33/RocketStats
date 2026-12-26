@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 from typing import Any
 
 from PySide6.QtCore import QObject, Signal
@@ -663,6 +664,8 @@ class StatsApiSessionTracker:
         self._local_loadout_json: str = "{}"
         self._goals_timeline: list[MatchGoalTelemetry] = []
         self._last_score_pair: tuple[int, int] = (0, 0)
+        self._last_goal_monotonic: float = 0.0
+        self._goal_replay_ended_since_last_goal: bool = True
         self._prev_local_goals: int = 0
         self._prev_local_assists: int = 0
         self._personal_events: list[MatchEventTelemetry] = []
@@ -704,6 +707,8 @@ class StatsApiSessionTracker:
         self._local_loadout_json = "{}"
         self._goals_timeline = []
         self._last_score_pair = (0, 0)
+        self._last_goal_monotonic = 0.0
+        self._goal_replay_ended_since_last_goal = True
         self._prev_local_goals = 0
         self._prev_local_assists = 0
         self._personal_events = []
@@ -862,6 +867,50 @@ class StatsApiSessionTracker:
             if merged.get("BallSpeed") is not None
             else merged.get("goalspeed")
         )
+
+        # Rocket League's TAStatsAPI emits:
+        # 1) a second dummy GoalScored packet with GoalSpeed=0.0 at the exact same clock, AND
+        # 2) sometimes an UpdateState score change milliseconds BEFORE GoalScored (which
+        #    _detect_score_change_goal recorded with goal_speed=None).
+        # Use REAL wall-clock time (time.monotonic()) + GoalReplayEnd boundary so a genuine
+        # 0:01 -> 0:00 kickoff keep-up goal (separated by replay + kickoff countdown in real
+        # time) is NEVER mistaken for a duplicate!
+        now_mono = time.monotonic()
+        if self._goals_timeline and not self._goal_replay_ended_since_last_goal:
+            last_g = self._goals_timeline[-1]
+            same_ot = last_g.is_overtime == self._last_is_overtime
+            real_dt = now_mono - self._last_goal_monotonic
+            clock_diff = (
+                abs(last_g.clock_seconds - self._last_clock_seconds)
+                if (self._last_clock_seconds is not None and last_g.clock_seconds is not None)
+                else None
+            )
+            if same_ot and clock_diff is not None and clock_diff < 0.5 and (
+                (goal_speed is not None and goal_speed <= 0.0)
+                or (scorer_ref is None and assister_ref is None)
+            ):
+                return
+            if (
+                same_ot
+                and last_g.is_for_us == is_for_us
+                and last_g.goal_speed is None
+                and real_dt <= 2.5
+            ):
+                self._goals_timeline[-1] = MatchGoalTelemetry(
+                    goal_index=last_g.goal_index,
+                    clock_seconds=last_g.clock_seconds,
+                    is_overtime=last_g.is_overtime,
+                    is_for_us=is_for_us,
+                    scored_by_local=last_g.scored_by_local or scored_by_local,
+                    assisted_by_local=last_g.assisted_by_local or assisted_by_local,
+                    goal_speed=round(goal_speed, 2) if (goal_speed is not None and goal_speed > 0.0) else None,
+                    score_for_after=last_g.score_for_after,
+                    score_against_after=last_g.score_against_after,
+                )
+                self._prev_local_goals = max(self._prev_local_goals, self._local_stats["goals"])
+                self._prev_local_assists = max(self._prev_local_assists, self._local_stats["assists"])
+                return
+
         prev_for, prev_against = self._last_score_pair
         new_for = prev_for + (1 if is_for_us else 0)
         new_against = prev_against + (0 if is_for_us else 1)
@@ -885,6 +934,8 @@ class StatsApiSessionTracker:
                 score_against_after=new_against,
             )
         )
+        self._last_goal_monotonic = now_mono
+        self._goal_replay_ended_since_last_goal = False
         self._prev_local_goals = max(self._prev_local_goals, self._local_stats["goals"])
         self._prev_local_assists = max(self._prev_local_assists, self._local_stats["assists"])
 
@@ -903,8 +954,19 @@ class StatsApiSessionTracker:
             self._prev_local_assists = self._local_stats["assists"]
             return
 
-        # One or both sides incremented
-        if score_for > prev_for:
+        # One or both sides incremented; avoid duplicating a GoalScored event that already
+        # recorded this exact goal within 2.5s of REAL wall-clock time (before GoalReplayEnd).
+        now_mono = time.monotonic()
+
+        def _already_recorded_recently(for_us: bool) -> bool:
+            if not self._goals_timeline or self._goal_replay_ended_since_last_goal:
+                return False
+            last_g = self._goals_timeline[-1]
+            if last_g.is_for_us != for_us or last_g.is_overtime != self._last_is_overtime:
+                return False
+            return (now_mono - self._last_goal_monotonic) <= 2.5
+
+        if score_for > prev_for and not _already_recorded_recently(True):
             scored_by_local = self._local_stats["goals"] > self._prev_local_goals
             assisted_by_local = (
                 not scored_by_local
@@ -923,7 +985,9 @@ class StatsApiSessionTracker:
                     score_against_after=score_against,
                 )
             )
-        if score_against > prev_against:
+            self._last_goal_monotonic = now_mono
+            self._goal_replay_ended_since_last_goal = False
+        if score_against > prev_against and not _already_recorded_recently(False):
             self._goals_timeline.append(
                 MatchGoalTelemetry(
                     goal_index=len(self._goals_timeline) + 1,
@@ -937,6 +1001,8 @@ class StatsApiSessionTracker:
                     score_against_after=score_against,
                 )
             )
+            self._last_goal_monotonic = now_mono
+            self._goal_replay_ended_since_last_goal = False
         self._last_score_pair = (score_for, score_against)
         self._prev_local_goals = self._local_stats["goals"]
         self._prev_local_assists = self._local_stats["assists"]
@@ -1145,6 +1211,9 @@ class StatsApiSessionTracker:
                 self._mark_kickoff_started()
                 if event_name in _GOAL_SCORED_EVENTS:
                     self._record_goal_from_event(merged)
+                else:
+                    # GoalReplayWillEnd / GoalReplayEnd -> returning to kickoff; next goal is always distinct
+                    self._goal_replay_ended_since_last_goal = True
             return None
 
         if event_name in _STAT_FEED_EVENTS:
@@ -1251,6 +1320,15 @@ class StatsApiSessionTracker:
                     synthetic, local_player_name=self._local_player_name
                 )
                 if isinstance(evt, MatchEndedEvent):
+                    if evt.playlist_id is not None and evt.playlist_id not in PLAYLISTS:
+                        if self._current_match_guid:
+                            self._emitted_end_guids.add(self._current_match_guid)
+                        get_logger().info(
+                            "[StatsAPI] Ignorado partido no competitivo (pl=%s guid=%s).",
+                            evt.playlist_id,
+                            evt.match_guid or self._current_match_guid,
+                        )
+                        return None
                     if self._current_match_guid:
                         self._emitted_end_guids.add(self._current_match_guid)
                     if self._lobby_players_by_id:
@@ -1314,6 +1392,15 @@ class StatsApiSessionTracker:
             evt = parse_stats_api_message(enriched, local_player_name=self._local_player_name)
             if isinstance(evt, MatchEndedEvent):
                 guid_key = evt.match_guid or self._current_match_guid
+                if evt.playlist_id is not None and evt.playlist_id not in PLAYLISTS:
+                    if guid_key is not None:
+                        self._emitted_end_guids.add(guid_key)
+                    get_logger().info(
+                        "[StatsAPI] Ignorado partido no competitivo (pl=%s guid=%s).",
+                        evt.playlist_id,
+                        guid_key,
+                    )
+                    return None
                 if guid_key is not None:
                     if guid_key in self._emitted_end_guids:
                         return None

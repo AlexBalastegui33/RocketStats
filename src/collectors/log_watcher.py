@@ -381,6 +381,7 @@ class LaunchLogParser:
                         MatchStartedEvent(
                             playlist_id=pid,
                             match_guid=res_id,
+                            is_reservation=True,
                             timestamp=utc_now(),
                         )
                     )
@@ -441,17 +442,14 @@ class LaunchLogParser:
 
         # Normal match end in Launch.log (`Party: Ranked Game Finished` / `ScriptLog: Match Ended`).
         if MATCH_ENDED_LOG_PATTERN.search(cleaned):
-            if self._active_match is not None and not self._active_match.ended:
-                if self._active_match.seen_presence:
-                    finalized = self._finalize_active_match()
-                    if finalized is not None:
-                        events.append(finalized)
-                else:
-                    self._active_match.ended = True
-                    self._pending_cancelled_match = (
-                        self._active_match.playlist_id,
-                        self._active_match.match_guid or self._active_match.reservation_id or "",
-                    )
+            if (
+                self._active_match is not None
+                and not self._active_match.ended
+                and self._active_match.seen_presence
+            ):
+                finalized = self._finalize_active_match()
+                if finalized is not None:
+                    events.append(finalized)
             return events
 
         # Early forfeit / instant leave disconnect or return to Main Menu / Training.
@@ -463,17 +461,14 @@ class LaunchLogParser:
                 self._in_training = True
             elif is_local_menu or "main menu" in cleaned.lower():
                 self._in_training = False
-            if self._active_match is not None and not self._active_match.ended:
-                if self._active_match.seen_presence:
-                    finalized = self._finalize_active_match()
-                    if finalized is not None:
-                        events.append(finalized)
-                else:
-                    self._active_match.ended = True
-                    self._pending_cancelled_match = (
-                        self._active_match.playlist_id,
-                        self._active_match.match_guid or self._active_match.reservation_id or "",
-                    )
+            if (
+                self._active_match is not None
+                and not self._active_match.ended
+                and self._active_match.seen_presence
+            ):
+                finalized = self._finalize_active_match()
+                if finalized is not None:
+                    events.append(finalized)
             if is_local_menu or is_rich_menu:
                 self._active_match = None
                 self._menu_entered_count += 1
@@ -551,15 +546,16 @@ class LaunchLogParser:
             self._pending_party_leader_mu = None
             if len(playlist_ids) == 1:
                 playlist_id = playlist_ids[0]
-                self._last_playlist_id = playlist_id
-                if pending_mu is not None:
-                    return SkillUpdateEvent(
-                        playlist_id=playlist_id,
-                        mmr=mu_to_mmr(pending_mu),
-                        mu=pending_mu,
-                        timestamp=utc_now(),
-                        source="launch_log",
-                    )
+                if playlist_id in PLAYLISTS:
+                    self._last_playlist_id = playlist_id
+                    if pending_mu is not None:
+                        return SkillUpdateEvent(
+                            playlist_id=playlist_id,
+                            mmr=mu_to_mmr(pending_mu),
+                            mu=pending_mu,
+                            timestamp=utc_now(),
+                            source="launch_log",
+                        )
             return None
 
         # 1) Playlist + Mu pattern (preferred: uses exact TrueSkill formula).

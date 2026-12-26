@@ -572,3 +572,26 @@ def test_cancelled_match_not_enough_players_is_completely_ignored() -> None:
     assert real_ff.result == "L"
     assert real_ff.score_for == 0
     assert real_ff.score_against == 0
+
+
+def test_stats_api_ignores_non_competitive_playlist_on_match_ended() -> None:
+    """LTM / Casual playlists (e.g. 94, 2) must not be recorded as ranked matches or telemetry."""
+    tracker = StatsApiSessionTracker(local_player_name="AlexBalastegui")
+    tracker.process_message({"Event": "MatchCreated", "Data": '{"MatchGuid":"LTM-94"}'})
+    tracker.process_message(
+        {
+            "Event": "UpdateState",
+            "Data": (
+                '{"MatchGuid":"LTM-94","PlaylistId":94,"TimeSeconds":0,'
+                '"Teams":[{"TeamNum":0,"Score":2},{"TeamNum":1,"Score":4}],'
+                '"Players":[{"Name":"AlexBalastegui","TeamNum":1,"Score":220}]}'
+            ),
+        }
+    )
+    assert (
+        tracker.process_message(
+            {"Event": "MatchEnded", "Data": '{"MatchGuid":"LTM-94","WinnerTeamNum":1}'}
+        )
+        is None
+    )
+    assert tracker.pop_pending_match_telemetry() is None

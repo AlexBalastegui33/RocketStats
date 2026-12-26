@@ -1098,3 +1098,85 @@ class TrackerDatabase:
                     )
                 )
             return out
+
+    def get_match_by_guid(self, match_guid: str) -> MatchRecord | None:
+        """Return the MatchRecord matching `match_guid` (newest if duplicated)."""
+        clean = match_guid.strip()
+        if not clean:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    id, session_id, sequence_number, playlist_id, result,
+                    score_for, score_against, mmr_before, mmr_after, mmr_delta,
+                    status, match_guid, is_mvp, played_at
+                FROM matches
+                WHERE match_guid = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (clean,),
+            ).fetchone()
+            if row is None:
+                return None
+            match_result: MatchResult = "W" if row["result"] == "W" else "L"
+            match_status: MatchStatus = (
+                "pending" if row["status"] == "pending" else "reconciled"
+            )
+            return MatchRecord(
+                id=int(row["id"]),
+                session_id=int(row["session_id"]),
+                sequence_number=int(row["sequence_number"]),
+                playlist_id=int(row["playlist_id"]),
+                result=match_result,
+                score_for=int(row["score_for"]),
+                score_against=int(row["score_against"]),
+                mmr_before=int(row["mmr_before"]) if row["mmr_before"] is not None else None,
+                mmr_after=int(row["mmr_after"]) if row["mmr_after"] is not None else None,
+                mmr_delta=int(row["mmr_delta"]) if row["mmr_delta"] is not None else None,
+                status=match_status,
+                match_guid=row["match_guid"],
+                is_mvp=bool(row["is_mvp"]),
+                played_at=_from_iso(row["played_at"]),
+            )
+
+    def get_match_lobby_encounters(self, match_guid: str) -> list[PlayerEncounterRecord]:
+        """Return all teammate/opponent encounter rows recorded for a single `match_guid`."""
+        clean = match_guid.strip()
+        if not clean:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, match_id, match_guid, player_id, nickname_at_match,
+                       playlist_id, relation, result, score_for, score_against, played_at
+                FROM player_encounters
+                WHERE match_guid = ?
+                ORDER BY CASE WHEN relation = 'teammate' THEN 0 ELSE 1 END,
+                         nickname_at_match COLLATE NOCASE ASC
+                """,
+                (clean,),
+            ).fetchall()
+            out: list[PlayerEncounterRecord] = []
+            for row in rows:
+                rel: PlayerRelation = (
+                    "teammate" if row["relation"] == "teammate" else "opponent"
+                )
+                res: MatchResult = "W" if row["result"] == "W" else "L"
+                out.append(
+                    PlayerEncounterRecord(
+                        id=int(row["id"]),
+                        match_id=int(row["match_id"]) if row["match_id"] is not None else None,
+                        match_guid=str(row["match_guid"]),
+                        player_id=str(row["player_id"]),
+                        nickname_at_match=str(row["nickname_at_match"]),
+                        playlist_id=int(row["playlist_id"]),
+                        relation=rel,
+                        result=res,
+                        score_for=int(row["score_for"]),
+                        score_against=int(row["score_against"]),
+                        played_at=_from_iso(row["played_at"]),
+                    )
+                )
+            return out

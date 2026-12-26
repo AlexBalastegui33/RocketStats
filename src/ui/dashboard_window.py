@@ -82,6 +82,8 @@ from src.system.input_binding import (
     qt_key_to_vk,
 )
 from src.system.update_checker import get_installed_version
+from src.telemetry_database import MatchTelemetryDatabase
+from src.ui.stats_page import StatsPageWidget
 from src.ui.tray import create_tray_icon
 
 # Restrained minimalist dark palette
@@ -1651,6 +1653,7 @@ class DashboardWindow(QMainWindow):
         self,
         db: TrackerDatabase,
         *,
+        telemetry_db: MatchTelemetryDatabase | None = None,
         initial_playlist_id: int = 11,
         player_name: str = "",
         lobby_hold_binding: str = "",
@@ -1658,6 +1661,7 @@ class DashboardWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self._db = db
+        self._telemetry_db = telemetry_db
         self._playlist_id = initial_playlist_id
         self._player_name = player_name.strip()
         self._lobby_hold_binding = lobby_hold_binding.strip()
@@ -1718,6 +1722,7 @@ class DashboardWindow(QMainWindow):
 
         for page_idx, label in (
             (0, "Resumen y MMR"),
+            (3, "Estadísticas"),
             (1, "Rivales y Compañeros"),
         ):
             nbtn = QPushButton(label, self._sidebar)
@@ -2014,6 +2019,9 @@ class DashboardWindow(QMainWindow):
         self._table.verticalHeader().setVisible(False)
         self._table.verticalHeader().setDefaultSectionSize(34)
         self._table.setIconSize(QSize(18, 18))
+        self._table.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._table.setToolTip("Haz clic en un partido para abrir el inspector detallado")
+        self._table.cellClicked.connect(self._on_overview_match_clicked)
 
         hdr = self._table.horizontalHeader()
         hdr.setHighlightSections(False)
@@ -2050,6 +2058,10 @@ class DashboardWindow(QMainWindow):
             self._on_lobby_hold_binding_changed
         )
         self._pages.addWidget(self._settings_page)
+
+        # Page 3: Estadísticas personales (telemetría, radar, clutch, medallas, récords, tendencias)
+        self._stats_page = StatsPageWidget(self._db, self._telemetry_db, self._pages)
+        self._pages.addWidget(self._stats_page)
         self._pages.setCurrentIndex(0)
 
     def _apply_styles(self) -> None:
@@ -2485,10 +2497,12 @@ class DashboardWindow(QMainWindow):
         self._active_page = page_index
         self._pages.setCurrentIndex(page_index)
         self._pl_bar.setVisible(page_index == 0)
-        self._refresh_btn.setVisible(page_index in (0, 1))
+        self._refresh_btn.setVisible(page_index in (0, 1, 3))
         self._sync_tab_checks()
         if page_index == 1:
             self._players_page.refresh_data()
+        elif page_index == 3:
+            self._stats_page.refresh_data()
 
     def set_lobby_hold_binding(self, binding: str) -> None:
         self._lobby_hold_binding = binding.strip()
@@ -2534,6 +2548,7 @@ class DashboardWindow(QMainWindow):
         )
         self._render_matches_table()
         self._players_page.refresh_data()
+        self._stats_page.refresh_data()
 
     def _sync_tab_checks(self) -> None:
         for pid, btn in self._playlist_buttons.items():
@@ -2652,6 +2667,14 @@ class DashboardWindow(QMainWindow):
         self._selected_day = selected
         self._render_matches_table()
 
+    def _on_overview_match_clicked(self, row: int, _col: int) -> None:
+        item = self._table.item(row, 0)
+        if item is None:
+            return
+        match = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(match, MatchRecord):
+            self._stats_page.open_match_inspector(match.match_guid, fallback_match=match)
+
     def _clear_day_filter(self) -> None:
         self._selected_day = None
         self._calendar.clear_selection()
@@ -2696,9 +2719,10 @@ class DashboardWindow(QMainWindow):
         mono: QFont,
         mono_bold: QFont,
     ) -> None:
-        # 0: Date/time
+        # 0: Date/time (stores MatchRecord for click-to-inspect drill-down)
         date_item = QTableWidgetItem(_format_local_datetime(match.played_at))
         date_item.setForeground(QColor(TEXT_SECONDARY))
+        date_item.setData(Qt.ItemDataRole.UserRole, match)
         self._table.setItem(row_idx, 0, date_item)
 
         # 1: Result (+ MVP star if won with MVP)

@@ -420,3 +420,59 @@ def test_update_thresholds_parser_from_trn_html_table_preserves_columns_and_nega
     merged_text = out.read_text(encoding="utf-8")
     assert '"I": {"min": 1864, "max": 2000}' in merged_text
     assert '"III": {"min": 142, "max": 156}' in merged_text
+
+
+def test_post_match_rank_overlay_stays_visible_on_play_again_reservation(
+    qapp: QApplication,
+) -> None:
+    """When pressing Play Again on the post-match screen, Launch.log CheckReservation fires
+    4-40s BEFORE MatchDestroyed leaves the scoreboard. Rank overlay MUST stay visible until
+    MatchDestroyed (or actual match load), not disappear early on the reservation!"""
+    from types import SimpleNamespace
+
+    from src.main import TrackerController
+    from src.models import MatchStartedEvent
+
+    del qapp
+    win = RankViewerWindow(
+        locked=True,
+        user_visible=True,
+        show_on_searching=False,
+        show_on_post_match=True,
+        show_always=False,
+    )
+    try:
+        win.set_game_active(True)
+        win.set_post_match(True)
+        assert win.is_post_match is True
+        assert win.isVisible() is True
+
+        started_calls: list[MatchStartedEvent] = []
+        ocr_cancelled: list[bool] = []
+        ctrl = SimpleNamespace(
+            _rank_overlay=win,
+            _cancel_ocr_timers=lambda: ocr_cancelled.append(True),
+            _last_match_destroyed_monotonic=0.0,
+            _session=SimpleNamespace(handle_match_started=started_calls.append),
+        )
+
+        # 1) Play Again reservation arrives while still on post-match scoreboard
+        TrackerController._handle_match_started(
+            ctrl,
+            MatchStartedEvent(playlist_id=13, match_guid="RES-NEXT", is_reservation=True),
+        )
+        assert win.is_post_match is True
+        assert win.isVisible() is True
+        assert started_calls == []
+        assert ocr_cancelled == []
+
+        # 2) Actual new match load (StatsAPI MatchCreated -> is_reservation=False) hides post-match
+        TrackerController._handle_match_started(
+            ctrl,
+            MatchStartedEvent(playlist_id=13, match_guid="GUID-NEXT", is_reservation=False),
+        )
+        assert win.is_post_match is False
+        assert len(started_calls) == 1
+        assert ocr_cancelled == [True]
+    finally:
+        win.close()
