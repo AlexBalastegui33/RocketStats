@@ -224,3 +224,234 @@ def test_dashboard_window_renders_filters_by_calendar_day_and_switches_playlist(
         win.deleteLater()
     finally:
         db.close()
+
+
+def test_smooth_scroll_controller_animates_slowly_per_pixel_on_all_match_tables(
+    qapp: QApplication,
+) -> None:
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QAbstractItemView, QTableWidget, QTableWidgetItem
+    from src.ui.smooth_scroll import SmoothScrollController, install_smooth_scroll
+
+    # 1. Standalone table wheel animation & step size check
+    table = QTableWidget(40, 2)
+    table.verticalHeader().setDefaultSectionSize(34)
+    for r in range(40):
+        table.setItem(r, 0, QTableWidgetItem(f"Match {r}"))
+        table.setItem(r, 1, QTableWidgetItem("W 3-1"))
+    table.resize(400, 200)
+    ctrl = install_smooth_scroll(table, rows_per_notch=1.25, duration_ms=180)
+    table.show()
+    qapp.processEvents()
+
+    assert table.verticalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel
+    assert table.alternatingRowColors() is True
+    assert table.verticalScrollBar().maximum() > 200
+
+    # Single downward wheel notch (-120) smoothly targets ~1.25 * 34 = 42.5 px (much slower than 3 rows!)
+    evt = QWheelEvent(
+        QPointF(50.0, 50.0),
+        QPointF(50.0, 50.0),
+        QPoint(0, 0),
+        QPoint(0, -120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    handled = ctrl._handle_wheel(evt)
+    assert handled is True
+    assert ctrl.is_animating is True
+    assert ctrl.target_value == pytest.approx(34.0 * 1.25)
+
+    # Second notch accumulates smoothly to ~2.5 * 34 = 85.0 px
+    handled2 = ctrl._handle_wheel(evt)
+    assert handled2 is True
+    assert ctrl.target_value == pytest.approx(34.0 * 2.5)
+
+    # At very top scrolling UP -> passes through (returns False) so parent QScrollArea can scroll
+    ctrl._anim.stop()
+    table.verticalScrollBar().setValue(0)
+    up_evt = QWheelEvent(
+        QPointF(50.0, 50.0),
+        QPointF(50.0, 50.0),
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    assert ctrl._handle_wheel(up_evt) is False
+    table.close()
+
+    # 2. Verify ALL desktop match tables have SmoothScrollController installed
+    now = datetime.now(timezone.utc)
+    db = _seed_sample_db(now)
+    try:
+        win = DashboardWindow(db, initial_playlist_id=11)
+        for tbl in (
+            win._table,
+            win._players_page._players_table,
+            win._players_page._enc_table,
+            win._stats_page._matches_table,
+            win._club_page._matches_table,
+        ):
+            assert tbl.verticalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel
+            assert tbl.alternatingRowColors() is True
+            assert isinstance(getattr(tbl, "_smooth_scroll_controller", None), SmoothScrollController)
+        win.close()
+    finally:
+        db.close()
+
+
+def test_dashboard_performance_lazy_dirty_cache_fast_headers_and_debounce(
+    qapp: QApplication,
+) -> None:
+    from PySide6.QtWidgets import QHeaderView
+
+    del qapp
+    now = datetime.now(timezone.utc)
+    db = _seed_sample_db(now)
+    try:
+        win = DashboardWindow(db, initial_playlist_id=11)
+
+        # 1. Lazy load: only page 0 rendered on init; hidden tabs stay dirty until visited
+        assert win._dirty_pages[0] is False
+        assert win._dirty_pages[1] is True
+        assert win._dirty_pages[3] is True
+        assert win._dirty_pages[4] is True
+
+        # 2. No table uses continuous O(N^2) ResizeToContents on any column
+        for tbl in (
+            win._table,
+            win._players_page._players_table,
+            win._players_page._enc_table,
+            win._stats_page._matches_table,
+            win._club_page._matches_table,
+        ):
+            hdr = tbl.horizontalHeader()
+            for col in range(tbl.columnCount()):
+                assert hdr.sectionResizeMode(col) != QHeaderView.ResizeMode.ResizeToContents
+
+        # 3. Visiting page 1 clears its dirty flag; re-visiting skips redundant refresh
+        refresh_calls = 0
+        orig_refresh = win._players_page.refresh_data
+
+        def _counting_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            orig_refresh()
+
+        win._players_page.refresh_data = _counting_refresh  # type: ignore[method-assign]
+        win.select_page(1)
+        assert refresh_calls == 1
+        assert win._dirty_pages[1] is False
+
+        win.select_page(0)
+        win.select_page(1)
+        assert refresh_calls == 1  # cached!
+
+        # 4. Calling refresh_data() while on page 0 marks page 1 dirty so next visit refreshes once
+        win.select_page(0)
+        win.refresh_data()
+        assert win._dirty_pages[1] is True
+        win.select_page(1)
+        assert refresh_calls == 2
+
+        # 5. Players search input uses 130ms debounce timer
+        assert win._players_page._search_debounce.interval() == 130
+        win.close()
+    finally:
+        db.close()
+
+
+def test_dense_settings_page_exposes_all_tray_controls_and_syncs_state(
+    qapp: QApplication,
+) -> None:
+    del qapp
+    now = datetime.now(timezone.utc)
+    db = _seed_sample_db(now)
+    try:
+        win = DashboardWindow(db, initial_playlist_id=11)
+        win.select_page(2)
+        sp = win._settings_page
+
+        # Sync state mirrors all system tray toggles, playlist combo, and restore button
+        win.sync_settings_state(
+            expanded=True,
+            locked=False,
+            auto_hide=True,
+            autostart_enabled=True,
+            scoreboard_ocr_enabled=False,
+            debug_mode=True,
+            auto_detect_playlist=False,
+            active_playlist_id=13,
+            can_restore_previous=True,
+        )
+        assert sp._expand_btn.text() == "Expandido"
+        assert sp._lock_btn.text() == "Editando"
+        assert sp._auto_hide_btn.text() == "Activado"
+        assert sp._autostart_btn.text() == "Activado"
+        assert sp._ocr_toggle_btn.text() == "Desactivado"
+        assert sp._debug_btn.text() == "Activado"
+        assert sp._restore_session_btn.isEnabled() is True
+        assert sp._playlist_combo.currentData() == 13
+
+        # Verify action & toggle signals fire cleanly
+        fired: list[str] = []
+        win.toggle_expand_requested.connect(lambda: fired.append("expand"))
+        win.toggle_lock_requested.connect(lambda: fired.append("lock"))
+        win.auto_hide_changed.connect(lambda v: fired.append(f"auto_hide:{v}"))
+        win.autostart_changed.connect(lambda v: fired.append(f"autostart:{v}"))
+        win.debug_mode_changed.connect(lambda v: fired.append(f"debug:{v}"))
+        win.playlist_auto_requested.connect(lambda: fired.append("pl:auto"))
+        win.playlist_selected_requested.connect(lambda p: fired.append(f"pl:{p}"))
+        win.restore_session_requested.connect(lambda: fired.append("restore"))
+        win.new_session_requested.connect(lambda: fired.append("new_session"))
+        win.configure_bridge_requested.connect(lambda: fired.append("bridge"))
+        win.setup_stats_api_requested.connect(lambda: fired.append("stats_api"))
+        win.check_updates_requested.connect(lambda: fired.append("updates"))
+        win.open_data_folder_requested.connect(lambda: fired.append("data_folder"))
+        win.open_logs_requested.connect(lambda: fired.append("logs"))
+
+        sp._expand_btn.click()
+        sp._lock_btn.click()
+        sp._auto_hide_btn.click()
+        sp._autostart_btn.click()
+        sp._debug_btn.click()
+        sp._playlist_combo.setCurrentIndex(0)  # Auto
+        sp._playlist_combo.setCurrentIndex(sp._playlist_combo.findData(11))  # 2v2
+        sp._restore_session_btn.click()
+        sp._new_session_btn.click()
+        sp._bridge_btn.click()
+        sp._stats_api_btn.click()
+        sp._updates_btn.click()
+        sp._data_folder_btn.click()
+        sp._logs_btn.click()
+
+        assert fired == [
+            "expand",
+            "lock",
+            "auto_hide:False",
+            "autostart:False",
+            "debug:False",
+            "pl:auto",
+            "pl:11",
+            "restore",
+            "new_session",
+            "bridge",
+            "stats_api",
+            "updates",
+            "data_folder",
+            "logs",
+        ]
+
+        # Smoke render dense 2x2 Settings page
+        pm = QPixmap(win.size())
+        win.render(pm)
+        assert not pm.isNull()
+        win.close()
+    finally:
+        db.close()

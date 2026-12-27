@@ -76,7 +76,7 @@ class TrackerTray(QObject):
         locked: bool = True,
         auto_hide: bool = False,
         autostart_enabled: bool = False,
-        scoreboard_ocr_enabled: bool = True,
+        scoreboard_ocr_enabled: bool = False,
         debug_mode: bool = False,
         auto_detect_playlist: bool = True,
         active_playlist_id: int = 11,

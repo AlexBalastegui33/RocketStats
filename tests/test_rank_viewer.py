@@ -339,6 +339,105 @@ def test_rank_viewer_no_shrink_on_f9_and_flush_right_edge(qapp: QApplication) ->
     win.close()
 
 
+def test_rank_viewer_progress_bar_flush_with_caps_and_zero_bleed(qapp) -> None:
+    """Vertical progress bar must touch both 45° cap bevels with zero gap and zero bleed behind caps."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    from src.rank_thresholds import compute_rank_progress
+    from src.ui.rank_viewer_window import _RankViewerCanvas
+
+    del qapp
+    canvas = _RankViewerCanvas()
+    canvas.set_dimensions(1.0, 1.0)
+    prog = compute_rank_progress(11, 1385)  # mid-division (~0.5..0.75 fill)
+    canvas.set_progress(prog, playlist_label="2v2")
+
+    img = QImage(canvas.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    canvas.render(img)
+
+    w = canvas.width()
+    h = canvas.height()
+    sx = w - 54
+    track_mid_x = sx - 3  # center of the 7px vertical bar
+
+    # At x = sx - 3:
+    # - top bevel diagonal is at y = 38 + (22 - 3) = 57
+    # - bottom bevel diagonal is at y = (h - 38) - (22 - 3) = h - 57
+    # 1) Just BELOW the top bevel (y = 59): track background must be painted (opaque, zero gap!)
+    top_below = img.pixelColor(track_mid_x, 59)
+    assert top_below.alpha() >= 200
+
+    # 2) Just ABOVE the bottom bevel (y = h - 59): cyan progress fill must reach flush (zero gap!)
+    bot_above = img.pixelColor(track_mid_x, h - 59)
+    assert bot_above.alpha() >= 200
+    assert bot_above.blue() > 170 and bot_above.green() > 110
+
+    # 3) Strictly INSIDE bottom cap along the same column (y = h - 42):
+    #    must be pure dark card color (NO bright cyan bleed through the alpha-240 cap!)
+    inside_bot_cap = img.pixelColor(track_mid_x, h - 42)
+    assert inside_bot_cap.blue() < 40 and inside_bot_cap.green() < 30
+
+    # 4) Strictly INSIDE top cap along the same column (y = 42): pure dark card color
+    inside_top_cap = img.pixelColor(track_mid_x, 42)
+    assert inside_top_cap.blue() < 40 and inside_top_cap.green() < 30
+
+    # 5) Test fractional UI scales (0.97x and 1.07x): ZERO 1px vertical seam along `sx`
+    #    between top/bottom caps, cyan fill, and right sidebar!
+    for frac_scale in (0.97, 1.07):
+        canvas.set_dimensions(frac_scale, 1.0)
+        img_f = QImage(canvas.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        img_f.fill(Qt.GlobalColor.transparent)
+        canvas.render(img_f)
+
+        wf = canvas.width()
+        hf = canvas.height()
+        sxf = wf - max(36, round(54.0 * frac_scale))
+
+        # Bottom cap meets right sidebar at exact integer `sxf`: both sides fully opaque (alpha >= 230)
+        left_cap_px = img_f.pixelColor(sxf - 1, hf - 20)
+        right_side_px = img_f.pixelColor(sxf, hf - 20)
+        assert left_cap_px.alpha() >= 230
+        assert right_side_px.alpha() >= 230
+
+        # Cyan progress fill meets right sidebar directly at `sxf - 1` (no 1px dark gap!)
+        fill_right_edge_px = img_f.pixelColor(sxf - 1, hf - round(38 * frac_scale) - round(22 * frac_scale) - 10)
+        assert fill_right_edge_px.alpha() >= 220
+        assert fill_right_edge_px.blue() > 170 and fill_right_edge_px.green() > 110
+
+        # Immediately inside the dark right sidebar (`x = sxf`) alongside the bottom bevel:
+        # must be pure dark sidebar color with ZERO 1px cyan glow overhang!
+        sidebar_bevel_px = img_f.pixelColor(sxf, hf - round(38 * frac_scale) - 4)
+        assert sidebar_bevel_px.blue() < 25 and sidebar_bevel_px.green() < 20
+
+    canvas.close()
+
+
+def test_rank_viewer_f9_drawer_uses_dark_style_and_auto_flips_at_bottom(qapp) -> None:
+    from src.ui.overlay_controls import F9_DRAWER_BG
+
+    del qapp
+    win = RankViewerWindow(
+        x=100,
+        y=99999,
+        ui_scale=1.0,
+        height_scale=1.0,
+        locked=False,
+        user_visible=True,
+        show_always=True,
+    )
+    try:
+        assert F9_DRAWER_BG in win._unlock_frame.styleSheet()
+        screen = win.screen()
+        if screen is not None:
+            geo = screen.geometry()
+            # Parked at bottom of screen -> F9 drawer flips to top while canvas stays flush at bottom!
+            assert win.unlock_dock == "top"
+            assert win.y() + win._canvas.y() == geo.top() + geo.height() - win._canvas.height()
+    finally:
+        win.close()
+
+
 def test_update_thresholds_parser_from_browser_text(tmp_path) -> None:
     from tools.update_thresholds import (
         parse_distribution_text_or_html,

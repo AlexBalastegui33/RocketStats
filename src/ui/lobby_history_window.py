@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 import time
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QShowEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -21,7 +21,13 @@ from PySide6.QtWidgets import (
 
 from src.config import MAX_UI_SCALE, MIN_UI_SCALE, clamp_ui_scale
 from src.models import PlayerRoleStats
-from src.ui.overlay_controls import OverlayEyeButton
+from src.ui.overlay_controls import (
+    OverlayEyeButton,
+    compute_overlay_f9_placement,
+    f9_card_border_css,
+    f9_drawer_stylesheet,
+    sync_f9_drawer_dock,
+)
 from src.ui.overlay_window import (
     COLOR_ACCENT,
     COLOR_BG,
@@ -36,6 +42,30 @@ from src.ui.overlay_window import (
 COLOR_TEAM_ALLY = "#38BDF8"
 COLOR_TEAM_OPP = "#FB7185"
 RECENT_ENCOUNTER_MATCH_THRESHOLD = 5
+
+
+def compute_lobby_window_placement(
+    *,
+    card_x: int,
+    card_y: int,
+    card_w: int,
+    card_h: int,
+    menu_h: int,
+    gap: int,
+    screen_geo: QRect,
+    locked: bool,
+) -> tuple[int, int, str, int, int]:
+    """Delegate to the shared F9 overlay placement engine."""
+    return compute_overlay_f9_placement(
+        card_x=card_x,
+        card_y=card_y,
+        card_w=card_w,
+        card_h=card_h,
+        menu_h=menu_h,
+        gap=gap,
+        screen_geo=screen_geo,
+        locked=locked,
+    )
 
 
 def format_last_seen_label(stats: PlayerRoleStats) -> tuple[str | None, bool]:
@@ -145,7 +175,8 @@ class LobbyHistoryWindow(QWidget):
         self._opponents: list[PlayerRoleStats] = []
         self._ally_team_name: str | None = None
         self._ally_team_color: str | None = None
-        self._drag_offset: QPoint | None = None
+        self._unlock_dock: str = "bottom"
+        self._drag_card_offset: QPoint | None = None
         self._preferred_pos = QPoint(x, y)
         self._on_shown_callback: Callable[[], None] | None = None
 
@@ -167,7 +198,8 @@ class LobbyHistoryWindow(QWidget):
         self._setup_window_flags()
         self._build_ui()
         self._apply_styles()
-        self.move(self._preferred_pos)
+        self._rebuild_rows()
+        self._sync_window_geometry()
 
     def _px(self, base: float, *, minimum: int = 1) -> int:
         return max(minimum, round(base * self._scale))
@@ -198,14 +230,14 @@ class LobbyHistoryWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
     def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        outer.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+        self._outer_layout = QVBoxLayout(self)
+        self._outer_layout.setContentsMargins(0, 0, 0, 0)
+        self._outer_layout.setSpacing(4)
+        self._outer_layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         self._card = QFrame(self)
         self._card.setObjectName("lobbyCard")
-        outer.addWidget(self._card)
+        self._outer_layout.addWidget(self._card)
 
         self._card_layout = QVBoxLayout(self._card)
         self._card_layout.setContentsMargins(12, 10, 12, 10)
@@ -253,11 +285,12 @@ class LobbyHistoryWindow(QWidget):
         opp_v.addLayout(self._opp_rows_container)
         self._card_layout.addWidget(self._opp_section)
 
-        # F9 Unlock Footer
-        self._unlock_frame = QFrame(self._card)
+        # External F9 Edit Drawer (separate darker frame docked below or above `_card`
+        # so `_card` always shows the true locked overlay dimensions and snaps flush to edges).
+        self._unlock_frame = QFrame(self)
         self._unlock_frame.setObjectName("lobbyUnlockFrame")
         unlock_v = QVBoxLayout(self._unlock_frame)
-        unlock_v.setContentsMargins(6, 5, 6, 5)
+        unlock_v.setContentsMargins(8, 6, 8, 6)
         unlock_v.setSpacing(5)
 
         top_row = QHBoxLayout()
@@ -299,7 +332,7 @@ class LobbyHistoryWindow(QWidget):
         self._cb_only_known.toggled.connect(self._on_only_known_toggled)
         unlock_v.addWidget(self._cb_only_known)
 
-        self._card_layout.addWidget(self._unlock_frame)
+        self._outer_layout.addWidget(self._unlock_frame)
 
     @property
     def is_locked(self) -> bool:
@@ -316,6 +349,10 @@ class LobbyHistoryWindow(QWidget):
     @property
     def ui_scale(self) -> float:
         return self._scale
+
+    @property
+    def unlock_dock(self) -> str:
+        return self._unlock_dock
 
     def set_on_shown_callback(self, callback: Callable[[], None] | None) -> None:
         self._on_shown_callback = callback
@@ -373,7 +410,7 @@ class LobbyHistoryWindow(QWidget):
         if self._locked == locked:
             return
         self._locked = locked
-        self._drag_offset = None
+        self._drag_card_offset = None
         self._hold_release_timer.stop()
         self._cancel_fade()
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, locked)
@@ -676,8 +713,7 @@ class LobbyHistoryWindow(QWidget):
         for p in opps:
             self._opp_rows_container.addWidget(self._make_player_row(p, self._opp_section))
 
-        self.adjustSize()
-        self._ensure_within_screen_bounds()
+        self._sync_window_geometry()
 
     def _apply_styles(self) -> None:
         pad_x = self._px(12, minimum=8)
@@ -711,14 +747,23 @@ class LobbyHistoryWindow(QWidget):
         self._unlock_badge.setFont(self._ui_font(7.0, bold=True))
         self._cb_only_known.setFont(self._ui_font(7.4))
 
-        border_color = (
-            "rgba(255, 255, 255, 28)"
-            if self._locked
-            else ("rgba(56, 189, 248, 175)" if self._user_visible else "rgba(244, 63, 94, 185)")
+        card_border_style = f9_card_border_css(
+            locked=self._locked, user_visible=self._user_visible
         )
         radius = self._px(10, minimum=6)
         sec_radius = self._px(6, minimum=4)
         badge_radius = self._px(4, minimum=3)
+        drawer_qss = f9_drawer_stylesheet(
+            "lobbyUnlockFrame",
+            user_visible=self._user_visible,
+            drawer_radius=self._px(8, minimum=5),
+            badge_radius=badge_radius,
+            badge_pad_x=self._px(5, minimum=3),
+            scale_val_pad_x=self._px(4, minimum=3),
+            checkbox_object_name="lobbyRuleCheck",
+            checkbox_size=self._px(12, minimum=9),
+            checkbox_spacing=self._px(5, minimum=3),
+        )
 
         ally_qc = QColor(self._ally_team_color) if self._ally_team_color else QColor(COLOR_TEAM_ALLY)
         if not ally_qc.isValid():
@@ -737,11 +782,11 @@ class LobbyHistoryWindow(QWidget):
         else:
             ally_title_hex = ally_hex
 
-        self._card.setStyleSheet(
+        self.setStyleSheet(
             f"""
             QFrame#lobbyCard {{
                 background-color: {COLOR_BG};
-                border: 1px solid {border_color};
+                border: {card_border_style};
                 border-radius: {radius}px;
             }}
             QLabel#lobbyHeader {{
@@ -771,73 +816,17 @@ class LobbyHistoryWindow(QWidget):
                 color: {COLOR_TEAM_OPP};
                 letter-spacing: 0.6px;
             }}
-            QFrame#lobbyUnlockFrame {{
-                background-color: rgba(15, 23, 42, 195);
-                border: 1px solid rgba(56, 189, 248, 90);
-                border-radius: {sec_radius}px;
-            }}
-            QLabel#unlockBadge {{
-                color: #0B1220;
-                background-color: {COLOR_ACCENT};
-                border-radius: {badge_radius}px;
-                padding: 1px {self._px(5, minimum=3)}px;
-            }}
-            QPushButton#scaleBtn {{
-                color: {COLOR_TEXT_PRIMARY};
-                background-color: rgba(56, 189, 248, 35);
-                border: 1px solid rgba(56, 189, 248, 130);
-                border-radius: {badge_radius}px;
-                padding: 0px;
-            }}
-            QPushButton#scaleBtn:hover {{
-                background-color: rgba(56, 189, 248, 75);
-            }}
-            QPushButton#scaleBtn:disabled {{
-                color: {COLOR_TEXT_MUTED};
-                background-color: rgba(255, 255, 255, 10);
-                border-color: rgba(255, 255, 255, 20);
-            }}
-            QPushButton#scaleValueBtn {{
-                color: {COLOR_ACCENT};
-                background-color: rgba(15, 23, 42, 180);
-                border: 1px solid rgba(56, 189, 248, 110);
-                border-radius: {badge_radius}px;
-                padding: 0px {self._px(4, minimum=3)}px;
-            }}
-            QPushButton#eyeToggleBtn {{
-                background-color: rgba(56, 189, 248, 30);
-                border: 1px solid rgba(56, 189, 248, 130);
-                border-radius: {badge_radius}px;
-                padding: 0px;
-            }}
-            QPushButton#eyeToggleBtn[overlayHidden="true"] {{
-                background-color: rgba(244, 63, 94, 42);
-                border: 1px solid rgba(244, 63, 94, 175);
-            }}
-            QCheckBox#lobbyRuleCheck {{
-                color: {COLOR_TEXT_PRIMARY};
-                spacing: {self._px(5, minimum=3)}px;
-            }}
-            QCheckBox#lobbyRuleCheck::indicator {{
-                width: {self._px(12, minimum=9)}px;
-                height: {self._px(12, minimum=9)}px;
-                border-radius: 3px;
-                border: 1px solid rgba(148, 163, 184, 150);
-                background-color: rgba(15, 23, 42, 200);
-            }}
-            QCheckBox#lobbyRuleCheck::indicator:checked {{
-                border-color: {COLOR_ACCENT};
-                background-color: {COLOR_ACCENT};
-            }}
+            {drawer_qss}
             """
         )
 
         self._unlock_frame.setVisible(not self._locked)
+        self._outer_layout.setSpacing(0 if self._locked else self._px(4, minimum=3))
         if not self._fading_out:
             self.setWindowOpacity(
                 self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
             )
-        self.adjustSize()
+        self._sync_window_geometry()
 
     def _on_eye_clicked(self) -> None:
         self.set_user_visible(not self._user_visible, emit=True)
@@ -846,48 +835,88 @@ class LobbyHistoryWindow(QWidget):
         self._only_if_known = bool(checked)
         self.only_if_known_changed.emit(self._only_if_known)
 
-    def _ensure_within_screen_bounds(self) -> None:
+    def _set_unlock_dock(self, dock: str) -> None:
+        self._unlock_dock = sync_f9_drawer_dock(
+            self._outer_layout,
+            self._card,
+            self._unlock_frame,
+            self._unlock_dock,
+            dock,
+        )
+
+    def _current_card_global_top_left(self) -> QPoint:
+        """Return the real `_card` top-left corner in global screen coordinates."""
+        return self.frameGeometry().topLeft() + self._card.pos()
+
+    def _sync_window_geometry(self, *, update_preferred: bool = False) -> None:
+        """Clamp `_card` to screen bounds, flip F9 drawer if needed, and keep `_card` anchored."""
+        self._card.adjustSize()
+        card_hint = self._card.sizeHint()
+        card_w = max(self._card.minimumWidth(), card_hint.width())
+        card_h = max(1, card_hint.height())
+
+        # Match external F9 drawer width to `_card` so F9 mode never inflates horizontal bounds.
+        self._unlock_frame.setMaximumWidth(card_w)
+        self._unlock_frame.setMinimumWidth(card_w)
+        menu_h = self._unlock_frame.sizeHint().height() if not self._locked else 0
+        gap = self._outer_layout.spacing() if not self._locked else 0
+
         screen = self.screen()
         if screen is None:
+            self._set_unlock_dock("bottom")
+            self.adjustSize()
+            if self.pos() != self._preferred_pos:
+                self.move(self._preferred_pos)
             return
-        geo = screen.geometry()
-        w = max(self.width(), self.sizeHint().width())
-        h = max(self.height(), self.sizeHint().height())
-        max_x = max(geo.left(), geo.left() + geo.width() - w)
-        max_y = max(geo.top(), geo.top() + geo.height() - h)
-        clamped_x = max(geo.left(), min(self._preferred_pos.x(), max_x))
-        clamped_y = max(geo.top(), min(self._preferred_pos.y(), max_y))
-        if self.x() != clamped_x or self.y() != clamped_y:
-            self.move(clamped_x, clamped_y)
+
+        clamped_x, clamped_y, dock, win_x, win_y = compute_lobby_window_placement(
+            card_x=self._preferred_pos.x(),
+            card_y=self._preferred_pos.y(),
+            card_w=card_w,
+            card_h=card_h,
+            menu_h=menu_h,
+            gap=gap,
+            screen_geo=screen.geometry(),
+            locked=self._locked,
+        )
+        if update_preferred:
+            self._preferred_pos = QPoint(clamped_x, clamped_y)
+        self._set_unlock_dock(dock)
+        self.adjustSize()
+        if self.x() != win_x or self.y() != win_y:
+            self.move(win_x, win_y)
+
+    def _ensure_within_screen_bounds(self) -> None:
+        self._sync_window_geometry(update_preferred=False)
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         _apply_win32_click_through(int(self.winId()), self._locked)
-        self._ensure_within_screen_bounds()
+        self._sync_window_geometry()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self._locked and event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_card_offset = (
+                event.globalPosition().toPoint() - self._current_card_global_top_left()
+            )
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if not self._locked and self._drag_offset is not None:
-            new_pos = event.globalPosition().toPoint() - self._drag_offset
-            self._preferred_pos = new_pos
-            self.move(new_pos)
+        if not self._locked and self._drag_card_offset is not None:
+            desired_card_pos = event.globalPosition().toPoint() - self._drag_card_offset
+            self._preferred_pos = desired_card_pos
+            self._sync_window_geometry(update_preferred=True)
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if not self._locked and self._drag_offset is not None:
-            self._drag_offset = None
-            self._preferred_pos = self.pos()
-            self._ensure_within_screen_bounds()
-            self._preferred_pos = self.pos()
-            self.position_changed.emit(self.x(), self.y())
+        if not self._locked and self._drag_card_offset is not None:
+            self._drag_card_offset = None
+            self._sync_window_geometry(update_preferred=True)
+            self.position_changed.emit(self._preferred_pos.x(), self._preferred_pos.y())
             event.accept()
             return
         super().mouseReleaseEvent(event)

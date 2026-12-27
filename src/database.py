@@ -998,6 +998,17 @@ class TrackerDatabase:
 
         where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         sql = f"""
+            WITH latest_enc AS (
+                SELECT
+                    player_id,
+                    result,
+                    relation,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY player_id
+                        ORDER BY played_at DESC, id DESC
+                    ) AS rn
+                FROM player_encounters
+            )
             SELECT
                 p.player_id,
                 p.platform,
@@ -1009,9 +1020,12 @@ class TrackerDatabase:
                 SUM(CASE WHEN e.relation = 'opponent' AND e.result = 'W' THEN 1 ELSE 0 END) AS opp_wins,
                 SUM(CASE WHEN e.relation = 'opponent' AND e.result = 'L' THEN 1 ELSE 0 END) AS opp_losses,
                 SUM(CASE WHEN e.relation = 'teammate' AND e.result = 'W' THEN 1 ELSE 0 END) AS mate_wins,
-                SUM(CASE WHEN e.relation = 'teammate' AND e.result = 'L' THEN 1 ELSE 0 END) AS mate_losses
+                SUM(CASE WHEN e.relation = 'teammate' AND e.result = 'L' THEN 1 ELSE 0 END) AS mate_losses,
+                le.result AS last_result,
+                le.relation AS last_relation
             FROM players p
             INNER JOIN player_encounters e ON e.player_id = p.player_id
+            LEFT JOIN latest_enc le ON le.player_id = p.player_id AND le.rn = 1
             {where_sql}
             GROUP BY p.player_id
             ORDER BY total_encounters DESC, last_match_at DESC, p.last_nickname COLLATE NOCASE ASC
@@ -1021,21 +1035,16 @@ class TrackerDatabase:
             summaries: list[PlayerHistorySummary] = []
             for row in rows:
                 pid = str(row["player_id"])
-                last_row = self._conn.execute(
-                    """
-                    SELECT result, relation
-                    FROM player_encounters
-                    WHERE player_id = ?
-                    ORDER BY played_at DESC, id DESC
-                    LIMIT 1
-                    """,
-                    (pid,),
-                ).fetchone()
-                last_res: MatchResult | None = None
-                last_rel: PlayerRelation | None = None
-                if last_row is not None:
-                    last_res = "W" if last_row["result"] == "W" else "L"
-                    last_rel = "teammate" if last_row["relation"] == "teammate" else "opponent"
+                last_res: MatchResult | None = (
+                    ("W" if row["last_result"] == "W" else "L")
+                    if row["last_result"] is not None
+                    else None
+                )
+                last_rel: PlayerRelation | None = (
+                    ("teammate" if row["last_relation"] == "teammate" else "opponent")
+                    if row["last_relation"] is not None
+                    else None
+                )
 
                 summaries.append(
                     PlayerHistorySummary(

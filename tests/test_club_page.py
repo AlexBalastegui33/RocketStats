@@ -381,7 +381,7 @@ def test_rl_color_picker_club_page_dashboard_and_lobby_overlay(
         ally_team_color="#086108",
     )
     assert overlay._ally_title.text() == "TURBO SQUAD"
-    assert "#086108" in overlay._card.styleSheet()
+    assert "#086108" in overlay.styleSheet()
 
     # Non-club match restores default TU EQUIPO + default ally blue
     overlay.show_lobby(
@@ -391,6 +391,6 @@ def test_rl_color_picker_club_page_dashboard_and_lobby_overlay(
         opponents=[opp],
     )
     assert overlay._ally_title.text() == "TU EQUIPO"
-    assert COLOR_TEAM_ALLY in overlay._card.styleSheet()
+    assert COLOR_TEAM_ALLY in overlay.styleSheet()
     overlay.close()
     overlay.deleteLater()

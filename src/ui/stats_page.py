@@ -72,6 +72,11 @@ from src.stats_analytics import (
     format_duration_mmss,
 )
 from src.telemetry_database import MatchTelemetryDatabase
+from src.ui.smooth_scroll import (
+    configure_fast_table_headers,
+    install_smooth_scroll,
+    resize_table_columns_once,
+)
 
 BG_WINDOW = "#0B0F14"
 BG_CARD = "#121720"
@@ -1049,6 +1054,13 @@ class StatsPageWidget(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        install_smooth_scroll(
+            self._scroll,
+            rows_per_notch=2.0,
+            duration_ms=190,
+            fallback_row_height=34,
+            enable_alternating_rows=False,
+        )
         outer.addWidget(self._scroll, 1)
 
         self._body = QWidget(self._scroll)
@@ -1229,12 +1241,12 @@ class StatsPageWidget(QWidget):
         self._matches_table.setCursor(Qt.CursorShape.PointingHandCursor)
         self._matches_table.cellClicked.connect(self._on_match_row_clicked)
 
-        mhdr = self._matches_table.horizontalHeader()
-        mhdr.setHighlightSections(False)
-        mhdr.setStretchLastSection(True)
-        for col in range(8):
-            mhdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        mhdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        configure_fast_table_headers(
+            self._matches_table,
+            stretch_cols=(8,),
+            stretch_last=True,
+        )
+        install_smooth_scroll(self._matches_table, rows_per_notch=1.25, duration_ms=200)
         hc_v.addWidget(self._matches_table, 1)
 
         row4.addWidget(hist_card, 1)
@@ -1575,64 +1587,71 @@ class StatsPageWidget(QWidget):
     def _render_matches_table(self, ds: StatsDataset) -> None:
         rows = ds.matches_newest_first
         self._hist_title.setText(f"Partidos analizados ({len(rows)})")
-        self._matches_table.setRowCount(len(rows))
-        mono = QFont("Cascadia Mono", 8.6)
-        mono_bold = QFont("Cascadia Mono", 8.6, QFont.Weight.Bold)
+        self._matches_table.setUpdatesEnabled(False)
+        try:
+            self._matches_table.setRowCount(len(rows))
+            mono = QFont("Cascadia Mono", 8.6)
+            mono_bold = QFont("Cascadia Mono", 8.6, QFont.Weight.Bold)
 
-        for idx, m in enumerate(rows):
-            dt_item = QTableWidgetItem(_fmt_local_dt(m.played_at))
-            dt_item.setForeground(QColor(TEXT_SECONDARY))
-            dt_item.setData(Qt.ItemDataRole.UserRole, m.match_guid)
-            self._matches_table.setItem(idx, 0, dt_item)
+            for idx, m in enumerate(rows):
+                dt_item = QTableWidgetItem(_fmt_local_dt(m.played_at))
+                dt_item.setForeground(QColor(TEXT_SECONDARY))
+                dt_item.setData(Qt.ItemDataRole.UserRole, m.match_guid)
+                self._matches_table.setItem(idx, 0, dt_item)
 
-            pl_txt = playlist_short_name(m.playlist_id) if m.playlist_id is not None else "—"
-            pl_item = QTableWidgetItem(pl_txt)
-            pl_item.setFont(mono)
-            pl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            pl_item.setForeground(QColor(TEXT_SECONDARY))
-            self._matches_table.setItem(idx, 1, pl_item)
+                pl_txt = playlist_short_name(m.playlist_id) if m.playlist_id is not None else "—"
+                pl_item = QTableWidgetItem(pl_txt)
+                pl_item.setFont(mono)
+                pl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                pl_item.setForeground(QColor(TEXT_SECONDARY))
+                self._matches_table.setItem(idx, 1, pl_item)
 
-            res_txt = "WIN ★" if (m.result == "W" and m.is_mvp) else ("WIN" if m.result == "W" else "LOSS")
-            res_item = QTableWidgetItem(res_txt)
-            res_item.setFont(mono_bold)
-            res_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            res_item.setForeground(QColor(COLOR_POS if m.result == "W" else COLOR_NEG))
-            self._matches_table.setItem(idx, 2, res_item)
+                res_txt = "WIN ★" if (m.result == "W" and m.is_mvp) else ("WIN" if m.result == "W" else "LOSS")
+                res_item = QTableWidgetItem(res_txt)
+                res_item.setFont(mono_bold)
+                res_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                res_item.setForeground(QColor(COLOR_POS if m.result == "W" else COLOR_NEG))
+                self._matches_table.setItem(idx, 2, res_item)
 
-            ot_sfx = " OT" if m.went_overtime else ""
-            sc_item = QTableWidgetItem(f"{m.score_for}-{m.score_against}{ot_sfx}")
-            sc_item.setFont(mono)
-            sc_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            sc_item.setForeground(QColor(TEXT_PRIMARY))
-            self._matches_table.setItem(idx, 3, sc_item)
+                ot_sfx = " OT" if m.went_overtime else ""
+                sc_item = QTableWidgetItem(f"{m.score_for}-{m.score_against}{ot_sfx}")
+                sc_item.setFont(mono)
+                sc_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                sc_item.setForeground(QColor(TEXT_PRIMARY))
+                self._matches_table.setItem(idx, 3, sc_item)
 
-            pts_item = QTableWidgetItem(str(m.score))
-            pts_item.setFont(mono_bold)
-            pts_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            pts_item.setForeground(QColor(ACCENT_BLUE))
-            self._matches_table.setItem(idx, 4, pts_item)
+                pts_item = QTableWidgetItem(str(m.score))
+                pts_item.setFont(mono_bold)
+                pts_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                pts_item.setForeground(QColor(ACCENT_BLUE))
+                self._matches_table.setItem(idx, 4, pts_item)
 
-            gap_item = QTableWidgetItem(f"{m.goals} / {m.assists} / {m.saves}")
-            gap_item.setFont(mono)
-            gap_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            gap_item.setForeground(QColor(TEXT_PRIMARY))
-            self._matches_table.setItem(idx, 5, gap_item)
+                gap_item = QTableWidgetItem(f"{m.goals} / {m.assists} / {m.saves}")
+                gap_item.setFont(mono)
+                gap_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                gap_item.setForeground(QColor(TEXT_PRIMARY))
+                self._matches_table.setItem(idx, 5, gap_item)
 
-            sh_item = QTableWidgetItem(str(m.shots))
-            sh_item.setFont(mono)
-            sh_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            sh_item.setForeground(QColor(TEXT_SECONDARY))
-            self._matches_table.setItem(idx, 6, sh_item)
+                sh_item = QTableWidgetItem(str(m.shots))
+                sh_item.setFont(mono)
+                sh_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                sh_item.setForeground(QColor(TEXT_SECONDARY))
+                self._matches_table.setItem(idx, 6, sh_item)
 
-            dm_item = QTableWidgetItem(str(m.demos))
-            dm_item.setFont(mono)
-            dm_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            dm_item.setForeground(QColor(COLOR_OPP if m.demos >= 2 else TEXT_SECONDARY))
-            self._matches_table.setItem(idx, 7, dm_item)
+                dm_item = QTableWidgetItem(str(m.demos))
+                dm_item.setFont(mono)
+                dm_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                dm_item.setForeground(QColor(COLOR_OPP if m.demos >= 2 else TEXT_SECONDARY))
+                self._matches_table.setItem(idx, 7, dm_item)
 
-            ar_item = QTableWidgetItem(format_arena_name(m.arena))
-            ar_item.setForeground(QColor(TEXT_SECONDARY))
-            self._matches_table.setItem(idx, 8, ar_item)
+                ar_item = QTableWidgetItem(format_arena_name(m.arena))
+                ar_item.setForeground(QColor(TEXT_SECONDARY))
+                self._matches_table.setItem(idx, 8, ar_item)
+
+            if rows:
+                resize_table_columns_once(self._matches_table, stretch_cols=(8,))
+        finally:
+            self._matches_table.setUpdatesEnabled(True)
 
     def _on_match_row_clicked(self, row: int, _col: int) -> None:
         item = self._matches_table.item(row, 0)

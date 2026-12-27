@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -64,6 +64,11 @@ from src.models import (
 )
 from src.stats_analytics import build_match_inspector_data, format_arena_name
 from src.telemetry_database import MatchTelemetryDatabase
+from src.ui.smooth_scroll import (
+    configure_fast_table_headers,
+    install_smooth_scroll,
+    resize_table_columns_once,
+)
 from src.ui.stats_page import MatchDetailDialog
 
 BG_WINDOW = "#0B0F14"
@@ -449,6 +454,10 @@ class _ClubConfigForm(QWidget):
         self._db = db
         self._members: list[ClubMember] = list(initial_club.members)
         self._all_players: list[PlayerHistorySummary] = []
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(130)
+        self._search_debounce.timeout.connect(self._render_candidates)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -546,7 +555,7 @@ class _ClubConfigForm(QWidget):
             "Buscar jugador encontrado en partidas o escribir nickname..."
         )
         self._search_edit.setClearButtonEnabled(True)
-        self._search_edit.textChanged.connect(lambda _t: self._render_candidates())
+        self._search_edit.textChanged.connect(lambda _t: self._search_debounce.start())
         self._search_edit.returnPressed.connect(self._on_add_manual_clicked)
         search_row.addWidget(self._search_edit, 1)
 
@@ -572,13 +581,12 @@ class _ClubConfigForm(QWidget):
         self._cand_table.setMinimumHeight(180)
         self._cand_table.setMaximumHeight(230)
 
-        chdr = self._cand_table.horizontalHeader()
-        chdr.setHighlightSections(False)
-        chdr.setStretchLastSection(False)
-        chdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        chdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        configure_fast_table_headers(
+            self._cand_table,
+            stretch_cols=(0,),
+            stretch_last=False,
+        )
+        install_smooth_scroll(self._cand_table, rows_per_notch=1.25, duration_ms=200)
         root.addWidget(self._cand_table)
 
         self._cand_empty_lbl = QLabel(
@@ -781,80 +789,86 @@ class _ClubConfigForm(QWidget):
             filtered = self._all_players
 
         visible = filtered[:40]
-        self._cand_table.setVisible(bool(visible))
-        self._cand_empty_lbl.setVisible(not visible)
-        self._cand_table.setRowCount(len(visible))
+        self._cand_table.setUpdatesEnabled(False)
+        try:
+            self._cand_table.setVisible(bool(visible))
+            self._cand_empty_lbl.setVisible(not visible)
+            self._cand_table.setRowCount(len(visible))
 
-        name_font = QFont("Segoe UI", 8.8, QFont.Weight.DemiBold)
-        mono = QFont("Cascadia Mono", 8.0)
+            name_font = QFont("Segoe UI", 8.8, QFont.Weight.DemiBold)
+            mono = QFont("Cascadia Mono", 8.0)
 
-        for r_idx, p in enumerate(visible):
-            in_club = self._is_summary_in_club(p)
-            n_item = QTableWidgetItem(p.last_nickname)
-            n_item.setFont(name_font)
-            n_item.setForeground(QColor(TEXT_PRIMARY))
-            self._cand_table.setItem(r_idx, 0, n_item)
+            for r_idx, p in enumerate(visible):
+                in_club = self._is_summary_in_club(p)
+                n_item = QTableWidgetItem(p.last_nickname)
+                n_item.setFont(name_font)
+                n_item.setForeground(QColor(TEXT_PRIMARY))
+                self._cand_table.setItem(r_idx, 0, n_item)
 
-            pl_item = QTableWidgetItem(p.platform or "—")
-            pl_item.setFont(mono)
-            pl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            pl_item.setForeground(QColor(TEXT_MUTED))
-            self._cand_table.setItem(r_idx, 1, pl_item)
+                pl_item = QTableWidgetItem(p.platform or "—")
+                pl_item.setFont(mono)
+                pl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                pl_item.setForeground(QColor(TEXT_MUTED))
+                self._cand_table.setItem(r_idx, 1, pl_item)
 
-            if p.mate_total > 0:
-                hist_txt = f"{p.mate_total}x comp. ({p.mate_wins}W-{p.mate_losses}L)"
-                hist_col = COLOR_ALLY
-            else:
-                hist_txt = f"{p.opp_total}x rival ({p.opp_wins}W-{p.opp_losses}L)"
-                hist_col = TEXT_SECONDARY
-            h_item = QTableWidgetItem(hist_txt)
-            h_item.setFont(mono)
-            h_item.setForeground(QColor(hist_col))
-            self._cand_table.setItem(r_idx, 2, h_item)
+                if p.mate_total > 0:
+                    hist_txt = f"{p.mate_total}x comp. ({p.mate_wins}W-{p.mate_losses}L)"
+                    hist_col = COLOR_ALLY
+                else:
+                    hist_txt = f"{p.opp_total}x rival ({p.opp_wins}W-{p.opp_losses}L)"
+                    hist_col = TEXT_SECONDARY
+                h_item = QTableWidgetItem(hist_txt)
+                h_item.setFont(mono)
+                h_item.setForeground(QColor(hist_col))
+                self._cand_table.setItem(r_idx, 2, h_item)
 
-            act_btn = QPushButton("✓ En el club" if in_club else "+ Añadir", self._cand_table)
-            act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            act_btn.setFixedHeight(24)
-            if in_club:
-                act_btn.setStyleSheet(
-                    f"""
-                    QPushButton {{
-                        background-color: rgba(52, 211, 153, 0.16);
-                        color: {COLOR_POS};
-                        border: 1px solid rgba(52, 211, 153, 0.45);
-                        border-radius: 5px;
-                        padding: 0px 10px;
-                        font-size: 7.8pt;
-                        font-weight: 600;
-                    }}
-                    QPushButton:hover {{
-                        background-color: rgba(248, 113, 113, 0.16);
-                        color: {COLOR_NEG};
-                        border-color: rgba(248, 113, 113, 0.45);
-                    }}
-                    """
-                )
-            else:
-                act_btn.setStyleSheet(
-                    f"""
-                    QPushButton {{
-                        background-color: {BG_ELEVATED};
-                        color: {TEXT_PRIMARY};
-                        border: 1px solid {BORDER_STRONG};
-                        border-radius: 5px;
-                        padding: 0px 10px;
-                        font-size: 7.8pt;
-                        font-weight: 600;
-                    }}
-                    QPushButton:hover {{
-                        background-color: rgba(96, 165, 250, 0.18);
-                        color: {ACCENT_BLUE};
-                        border-color: rgba(96, 165, 250, 0.55);
-                    }}
-                    """
-                )
-            act_btn.clicked.connect(lambda _c=False, summary=p: self._toggle_summary_member(summary))
-            self._cand_table.setCellWidget(r_idx, 3, act_btn)
+                act_btn = QPushButton("✓ En el club" if in_club else "+ Añadir", self._cand_table)
+                act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                act_btn.setFixedHeight(24)
+                if in_club:
+                    act_btn.setStyleSheet(
+                        f"""
+                        QPushButton {{
+                            background-color: rgba(52, 211, 153, 0.16);
+                            color: {COLOR_POS};
+                            border: 1px solid rgba(52, 211, 153, 0.45);
+                            border-radius: 5px;
+                            padding: 0px 10px;
+                            font-size: 7.8pt;
+                            font-weight: 600;
+                        }}
+                        QPushButton:hover {{
+                            background-color: rgba(248, 113, 113, 0.16);
+                            color: {COLOR_NEG};
+                            border-color: rgba(248, 113, 113, 0.45);
+                        }}
+                        """
+                    )
+                else:
+                    act_btn.setStyleSheet(
+                        f"""
+                        QPushButton {{
+                            background-color: {BG_ELEVATED};
+                            color: {TEXT_PRIMARY};
+                            border: 1px solid {BORDER_STRONG};
+                            border-radius: 5px;
+                            padding: 0px 10px;
+                            font-size: 7.8pt;
+                            font-weight: 600;
+                        }}
+                        QPushButton:hover {{
+                            background-color: rgba(96, 165, 250, 0.18);
+                            color: {ACCENT_BLUE};
+                            border-color: rgba(96, 165, 250, 0.55);
+                        }}
+                        """
+                    )
+                act_btn.clicked.connect(lambda _c=False, summary=p: self._toggle_summary_member(summary))
+                self._cand_table.setCellWidget(r_idx, 3, act_btn)
+            if visible:
+                resize_table_columns_once(self._cand_table, stretch_cols=(0,))
+        finally:
+            self._cand_table.setUpdatesEnabled(True)
 
     def _update_preview(self) -> None:
         name = self._name_edit.text().strip() or "Nombre de tu Club"
@@ -1128,6 +1142,13 @@ class ClubPageWidget(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        install_smooth_scroll(
+            scroll,
+            rows_per_notch=2.0,
+            duration_ms=190,
+            fallback_row_height=34,
+            enable_alternating_rows=False,
+        )
         outer.addWidget(scroll, 1)
 
         content = QWidget(scroll)
@@ -1358,16 +1379,12 @@ class ClubPageWidget(QWidget):
         self._matches_table.setCursor(Qt.CursorShape.PointingHandCursor)
         self._matches_table.cellClicked.connect(self._on_match_row_clicked)
 
-        mhdr = self._matches_table.horizontalHeader()
-        mhdr.setHighlightSections(False)
-        mhdr.setStretchLastSection(True)
-        mhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        mhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        mhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        mhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        mhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        mhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        mhdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        configure_fast_table_headers(
+            self._matches_table,
+            stretch_cols=(2,),
+            stretch_last=True,
+        )
+        install_smooth_scroll(self._matches_table, rows_per_notch=1.25, duration_ms=200)
         hc_v.addWidget(self._matches_table, 1)
 
         dw.addWidget(hist_card)
@@ -1673,70 +1690,76 @@ class ClubPageWidget(QWidget):
     def _render_matches_table(self, ds: ClubDataset) -> None:
         rows = ds.matches
         self._hist_title.setText(f"Historial de partidos del club ({len(rows)})")
-        self._matches_table.setRowCount(len(rows))
+        self._matches_table.setUpdatesEnabled(False)
+        try:
+            self._matches_table.setRowCount(len(rows))
 
-        mono = QFont("Cascadia Mono", 8.4)
-        mono_bold = QFont("Cascadia Mono", 8.6, QFont.Weight.Bold)
-        ui_font = QFont("Segoe UI", 8.5)
-        ui_bold = QFont("Segoe UI", 8.5, QFont.Weight.DemiBold)
+            mono = QFont("Cascadia Mono", 8.4)
+            mono_bold = QFont("Cascadia Mono", 8.6, QFont.Weight.Bold)
+            ui_font = QFont("Segoe UI", 8.5)
+            ui_bold = QFont("Segoe UI", 8.5, QFont.Weight.DemiBold)
 
-        for r_idx, m in enumerate(rows):
-            dt_item = QTableWidgetItem(_fmt_local_dt(m.played_at))
-            dt_item.setFont(mono)
-            dt_item.setForeground(QColor(TEXT_SECONDARY))
-            dt_item.setData(Qt.ItemDataRole.UserRole, m.match_guid if m.has_telemetry else "")
-            self._matches_table.setItem(r_idx, 0, dt_item)
+            for r_idx, m in enumerate(rows):
+                dt_item = QTableWidgetItem(_fmt_local_dt(m.played_at))
+                dt_item.setFont(mono)
+                dt_item.setForeground(QColor(TEXT_SECONDARY))
+                dt_item.setData(Qt.ItemDataRole.UserRole, m.match_guid if m.has_telemetry else "")
+                self._matches_table.setItem(r_idx, 0, dt_item)
 
-            pl_item = QTableWidgetItem(playlist_short_name(m.playlist_id))
-            pl_item.setFont(mono)
-            pl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            pl_item.setForeground(QColor(TEXT_SECONDARY))
-            self._matches_table.setItem(r_idx, 1, pl_item)
+                pl_item = QTableWidgetItem(playlist_short_name(m.playlist_id))
+                pl_item.setFont(mono)
+                pl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                pl_item.setForeground(QColor(TEXT_SECONDARY))
+                self._matches_table.setItem(r_idx, 1, pl_item)
 
-            lineup_txt = " + ".join(m.teammate_names) if m.teammate_names else "—"
-            lu_item = QTableWidgetItem(lineup_txt)
-            lu_item.setFont(ui_bold)
-            lu_item.setForeground(QColor(TEXT_PRIMARY))
-            self._matches_table.setItem(r_idx, 2, lu_item)
+                lineup_txt = " + ".join(m.teammate_names) if m.teammate_names else "—"
+                lu_item = QTableWidgetItem(lineup_txt)
+                lu_item.setFont(ui_bold)
+                lu_item.setForeground(QColor(TEXT_PRIMARY))
+                self._matches_table.setItem(r_idx, 2, lu_item)
 
-            res_item = QTableWidgetItem(m.result)
-            res_item.setFont(mono_bold)
-            res_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            res_item.setForeground(QColor(COLOR_POS if m.result == "W" else COLOR_NEG))
-            self._matches_table.setItem(r_idx, 3, res_item)
+                res_item = QTableWidgetItem(m.result)
+                res_item.setFont(mono_bold)
+                res_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                res_item.setForeground(QColor(COLOR_POS if m.result == "W" else COLOR_NEG))
+                self._matches_table.setItem(r_idx, 3, res_item)
 
-            score_txt = f"{m.score_for} - {m.score_against}" + (" OT" if m.went_overtime else "")
-            sc_item = QTableWidgetItem(score_txt)
-            sc_item.setFont(mono_bold)
-            sc_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            sc_item.setForeground(QColor(TEXT_PRIMARY))
-            self._matches_table.setItem(r_idx, 4, sc_item)
+                score_txt = f"{m.score_for} - {m.score_against}" + (" OT" if m.went_overtime else "")
+                sc_item = QTableWidgetItem(score_txt)
+                sc_item.setFont(mono_bold)
+                sc_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                sc_item.setForeground(QColor(TEXT_PRIMARY))
+                self._matches_table.setItem(r_idx, 4, sc_item)
 
-            if m.mmr_delta is not None:
-                mmr_txt = format_mmr_delta(m.mmr_delta)
-                mmr_col = (
-                    COLOR_POS
-                    if m.mmr_delta > 0
-                    else (COLOR_NEG if m.mmr_delta < 0 else TEXT_SECONDARY)
-                )
-            else:
-                mmr_txt = "—"
-                mmr_col = TEXT_MUTED
-            mmr_item = QTableWidgetItem(mmr_txt)
-            mmr_item.setFont(mono_bold)
-            mmr_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            mmr_item.setForeground(QColor(mmr_col))
-            self._matches_table.setItem(r_idx, 5, mmr_item)
+                if m.mmr_delta is not None:
+                    mmr_txt = format_mmr_delta(m.mmr_delta)
+                    mmr_col = (
+                        COLOR_POS
+                        if m.mmr_delta > 0
+                        else (COLOR_NEG if m.mmr_delta < 0 else TEXT_SECONDARY)
+                    )
+                else:
+                    mmr_txt = "—"
+                    mmr_col = TEXT_MUTED
+                mmr_item = QTableWidgetItem(mmr_txt)
+                mmr_item.setFont(mono_bold)
+                mmr_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                mmr_item.setForeground(QColor(mmr_col))
+                self._matches_table.setItem(r_idx, 5, mmr_item)
 
-            arena_txt = format_arena_name(m.arena) if m.arena else "—"
-            ar_item = QTableWidgetItem(arena_txt)
-            ar_item.setFont(ui_font)
-            ar_item.setForeground(QColor(TEXT_MUTED))
-            self._matches_table.setItem(r_idx, 6, ar_item)
+                arena_txt = format_arena_name(m.arena) if m.arena else "—"
+                ar_item = QTableWidgetItem(arena_txt)
+                ar_item.setFont(ui_font)
+                ar_item.setForeground(QColor(TEXT_MUTED))
+                self._matches_table.setItem(r_idx, 6, ar_item)
 
-        # Keep table height comfortable inside the outer scroll area
-        visible_rows = min(max(len(rows), 4), 12)
-        self._matches_table.setFixedHeight(36 + visible_rows * 34 + 6)
+            if rows:
+                resize_table_columns_once(self._matches_table, stretch_cols=(2,))
+            # Keep table height comfortable inside the outer scroll area
+            visible_rows = min(max(len(rows), 4), 12)
+            self._matches_table.setFixedHeight(36 + visible_rows * 34 + 6)
+        finally:
+            self._matches_table.setUpdatesEnabled(True)
 
     def _on_match_row_clicked(self, row: int, _col: int) -> None:
         item = self._matches_table.item(row, 0)

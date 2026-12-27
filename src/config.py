@@ -172,7 +172,8 @@ class AppConfig:
     game_poll_interval_ms: int = 3000
     start_with_windows: bool = False
     first_run_completed: bool = False
-    scoreboard_ocr_enabled: bool = True
+    scoreboard_ocr_enabled: bool = False
+    ocr_default_off_migrated: bool = True
     max_recent_matches: int = 8
     club_name: str = ""
     club_primary_color: str = ""
@@ -231,6 +232,11 @@ def load_config(path: Path | None = None) -> AppConfig:
     defaults = asdict(AppConfig())
     filtered = {k: v for k, v in raw_data.items() if k in defaults}
     merged = {**defaults, **filtered}
+    # One-time migration for configs created before OCR became opt-in (disabled by default):
+    # ensures updating from an older version turns OCR off until explicitly enabled in Settings.
+    if not bool(raw_data.get("ocr_default_off_migrated", False)):
+        merged["scoreboard_ocr_enabled"] = False
+        merged["ocr_default_off_migrated"] = True
     merged["ui_scale"] = clamp_ui_scale(merged.get("ui_scale", 1.0))
     merged["rank_overlay_scale"] = clamp_ui_scale(merged.get("rank_overlay_scale", 1.0))
     merged["rank_overlay_height_scale"] = clamp_rank_height_scale(

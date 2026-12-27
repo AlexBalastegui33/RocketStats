@@ -40,7 +40,13 @@ from src.models import (
     format_mmr_delta,
 )
 from src.rank_thresholds import DIV_ROMAN, compute_rank_progress, rank_tint_rgb, tier_name
-from src.ui.overlay_controls import OverlayEyeButton
+from src.ui.overlay_controls import (
+    OverlayEyeButton,
+    compute_overlay_f9_placement,
+    f9_card_border_css,
+    f9_drawer_stylesheet,
+    sync_f9_drawer_dock,
+)
 
 # Palette constants (Modern Dark HUD)
 COLOR_BG = "rgba(13, 17, 23, 224)"
@@ -532,7 +538,8 @@ class OverlayWindow(QWidget):
         self._game_active = True
         self._game_minimized = False
         self._on_shown_callback: Callable[[], None] | None = None
-        self._drag_offset: QPoint | None = None
+        self._unlock_dock: str = "bottom"
+        self._drag_card_offset: QPoint | None = None
         self._preferred_pos = QPoint(x, y)
         self._last_snapshot: SessionSnapshot | None = None
         self._sync_state: str = "idle"
@@ -673,8 +680,7 @@ class OverlayWindow(QWidget):
 
         self._card_layout.addWidget(self._expanded_panel)
 
-        # ---- Bottom Action Footer (F10 restore badge & F9 move/scale controls) ----
-        # Placed strictly BELOW the overlay so toggling F9/F10 never shifts horizontal width.
+        # ---- F10 Restore Badge (runtime badge inside real card) ----
         self._footer_bar = QWidget(self._card)
         self._footer_layout = QHBoxLayout(self._footer_bar)
         self._footer_layout.setContentsMargins(0, 2, 0, 0)
@@ -685,11 +691,17 @@ class OverlayWindow(QWidget):
         self._restore_badge.setObjectName("restoreBadge")
         self._restore_badge.setVisible(False)
         self._footer_layout.addWidget(self._restore_badge)
+        self._footer_layout.addStretch(1)
+        self._footer_bar.setVisible(False)
+        self._card_layout.addWidget(self._footer_bar)
 
-        self._unlock_bar = QWidget(self._footer_bar)
+        # ---- External Darker F9 Edit Drawer (sibling of `_card`, auto-flips bottom/top) ----
+        self._unlock_bar = QFrame(self)
+        self._unlock_bar.setObjectName("hudUnlockFrame")
         self._unlock_bar_layout = QHBoxLayout(self._unlock_bar)
-        self._unlock_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._unlock_bar_layout.setContentsMargins(8, 5, 8, 5)
         self._unlock_bar_layout.setSpacing(4)
+        self._unlock_bar_layout.addStretch(1)
 
         self._scale_down_btn = QPushButton("−", self._unlock_bar)
         self._scale_down_btn.setObjectName("scaleBtn")
@@ -722,11 +734,10 @@ class OverlayWindow(QWidget):
             "Arrastra para mover • Rueda o esquina para escalar • Pulsa F9 para bloquear"
         )
         self._unlock_bar_layout.addWidget(self._unlock_badge)
+        self._unlock_bar_layout.addStretch(1)
 
-        self._footer_layout.addWidget(self._unlock_bar)
-        self._footer_layout.addStretch(1)
-        self._footer_bar.setVisible(False)
-        self._card_layout.addWidget(self._footer_bar)
+        self._unlock_bar.setVisible(not self._locked)
+        self._root_layout.addWidget(self._unlock_bar)
 
         # Floating bottom-right corner resize grip (only visible when unlocked)
         self._resize_grip = _ResizeGripWidget(self, self._card)
@@ -788,6 +799,10 @@ class OverlayWindow(QWidget):
     @property
     def is_user_visible(self) -> bool:
         return self._user_visible
+
+    @property
+    def unlock_dock(self) -> str:
+        return self._unlock_dock
 
     def set_user_visible(self, visible: bool, *, emit: bool = False) -> None:
         new_state = bool(visible)
@@ -942,12 +957,9 @@ class OverlayWindow(QWidget):
 
     def _refresh_visual_mode(self) -> None:
         s = self._scale
-        if self._locked:
-            border = COLOR_BORDER_LOCKED
-        elif self._user_visible:
-            border = COLOR_BORDER_UNLOCKED
-        else:
-            border = "rgba(244, 63, 94, 185)"
+        card_border_css = f9_card_border_css(
+            locked=self._locked, user_visible=self._user_visible
+        )
         card_radius = self._px(12, minimum=6)
         badge_radius = self._px(4, minimum=3)
         pad_v = self._px(1, minimum=1)
@@ -957,6 +969,7 @@ class OverlayWindow(QWidget):
         # all extra content (F8 panel, F9/F10 footer, MVP/pending text) grows vertically downward.
         fixed_w = self._px(self.BASE_WIDTH, minimum=230)
         self._card.setFixedWidth(fixed_w)
+        self._unlock_bar.setFixedWidth(fixed_w)
 
         # Scaled layouts
         self._card_layout.setContentsMargins(
@@ -974,7 +987,12 @@ class OverlayWindow(QWidget):
             0,
         )
         self._footer_layout.setSpacing(self._px(6, minimum=3))
-        self._unlock_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._unlock_bar_layout.setContentsMargins(
+            self._px(8, minimum=5),
+            self._px(5, minimum=3),
+            self._px(8, minimum=5),
+            self._px(5, minimum=3),
+        )
         self._unlock_bar_layout.setSpacing(self._px(4, minimum=2))
         self._exp_layout.setContentsMargins(0, self._px(4, minimum=2), 0, self._px(2, minimum=1))
         self._exp_layout.setSpacing(self._px(8, minimum=4))
@@ -1010,6 +1028,7 @@ class OverlayWindow(QWidget):
         self._eye_btn.set_scaled_size(scale_btn_h)
         self._eye_btn.set_overlay_visible(self._user_visible)
         self._scale_reset_btn.setFixedHeight(scale_btn_h)
+        self._unlock_badge.setFixedHeight(scale_btn_h)
         self._scale_reset_btn.setText(f"{round(s * 100)}%")
         self._scale_down_btn.setEnabled(s > MIN_UI_SCALE + 0.005)
         self._scale_up_btn.setEnabled(s < MAX_UI_SCALE - 0.005)
@@ -1021,18 +1040,20 @@ class OverlayWindow(QWidget):
 
         self._sparkline.set_scale(s)
 
-        self._card.setStyleSheet(
+        drawer_qss = f9_drawer_stylesheet(
+            "hudUnlockFrame",
+            user_visible=self._user_visible,
+            drawer_radius=self._px(8, minimum=5),
+            badge_radius=badge_radius,
+            badge_pad_x=pad_h,
+            scale_val_pad_x=self._px(5, minimum=3),
+        )
+        self.setStyleSheet(
             f"""
             QFrame#hudCard {{
                 background-color: {COLOR_BG};
-                border: 1px solid {border};
+                border: {card_border_css};
                 border-radius: {card_radius}px;
-            }}
-            QLabel#unlockBadge {{
-                color: #0B1220;
-                background-color: {COLOR_ACCENT};
-                border-radius: {badge_radius}px;
-                padding: {pad_v}px {pad_h}px;
             }}
             QLabel#restoreBadge {{
                 color: {COLOR_MVP};
@@ -1040,48 +1061,6 @@ class OverlayWindow(QWidget):
                 border: 1px solid rgba(251, 191, 36, 100);
                 border-radius: {badge_radius}px;
                 padding: {pad_v}px {pad_h}px;
-            }}
-            QPushButton#scaleBtn {{
-                color: {COLOR_TEXT_PRIMARY};
-                background-color: rgba(56, 189, 248, 35);
-                border: 1px solid rgba(56, 189, 248, 130);
-                border-radius: {badge_radius}px;
-                padding: 0px;
-            }}
-            QPushButton#scaleBtn:hover {{
-                background-color: rgba(56, 189, 248, 75);
-            }}
-            QPushButton#scaleBtn:disabled {{
-                color: {COLOR_TEXT_MUTED};
-                background-color: rgba(255, 255, 255, 10);
-                border-color: rgba(255, 255, 255, 20);
-            }}
-            QPushButton#scaleValueBtn {{
-                color: {COLOR_ACCENT};
-                background-color: rgba(15, 23, 42, 180);
-                border: 1px solid rgba(56, 189, 248, 110);
-                border-radius: {badge_radius}px;
-                padding: 0px {self._px(5, minimum=3)}px;
-            }}
-            QPushButton#scaleValueBtn:hover {{
-                background-color: rgba(56, 189, 248, 45);
-                color: {COLOR_TEXT_PRIMARY};
-            }}
-            QPushButton#eyeToggleBtn {{
-                background-color: rgba(56, 189, 248, 30);
-                border: 1px solid rgba(56, 189, 248, 130);
-                border-radius: {badge_radius}px;
-                padding: 0px;
-            }}
-            QPushButton#eyeToggleBtn:hover {{
-                background-color: rgba(56, 189, 248, 70);
-            }}
-            QPushButton#eyeToggleBtn[overlayHidden="true"] {{
-                background-color: rgba(244, 63, 94, 42);
-                border: 1px solid rgba(244, 63, 94, 175);
-            }}
-            QPushButton#eyeToggleBtn[overlayHidden="true"]:hover {{
-                background-color: rgba(244, 63, 94, 82);
             }}
             QPushButton#syncMmrBtn {{
                 background-color: rgba(56, 189, 248, 28);
@@ -1115,10 +1094,12 @@ class OverlayWindow(QWidget):
                 border: 1px solid rgba(244, 63, 94, 95);
                 border-radius: {self._px(6, minimum=4)}px;
             }}
+            {drawer_qss}
             """
         )
 
         self._unlock_bar.setVisible(not self._locked)
+        self._root_layout.setSpacing(0 if self._locked else self._px(4, minimum=3))
         self._resize_grip.setVisible(not self._locked)
         self._sync_footer_visibility()
         self._expanded_panel.setVisible(self._expanded)
@@ -1130,29 +1111,52 @@ class OverlayWindow(QWidget):
         )
 
         self._card.updateGeometry()
-        self._root_layout.activate()
-        self.adjustSize()
-        self._ensure_within_screen_bounds()
+        self._sync_window_geometry()
         self._position_resize_grip()
 
-    def _ensure_within_screen_bounds(self) -> None:
-        """Keep expanded/scaled overlay inside screen edges without losing preferred anchor."""
+    def _current_card_global_top_left(self) -> QPoint:
+        return self.frameGeometry().topLeft() + self._card.pos()
+
+    def _sync_window_geometry(self, *, update_preferred: bool = False) -> None:
+        """Keep `_card` flush within screen edges and auto-flip the F9 drawer bottom/top."""
+        self._card.adjustSize()
+        card_hint = self._card.sizeHint()
+        card_w = max(self._card.width(), card_hint.width())
+        card_h = max(1, card_hint.height())
+        menu_h = self._unlock_bar.sizeHint().height() if not self._locked else 0
+        gap = self._root_layout.spacing() if not self._locked else 0
+
         screen = self.screen()
         if screen is None:
+            self._unlock_dock = sync_f9_drawer_dock(
+                self._root_layout, self._card, self._unlock_bar, self._unlock_dock, "bottom"
+            )
+            self.adjustSize()
+            if self.pos() != self._preferred_pos:
+                self.move(self._preferred_pos)
             return
-        geo = screen.availableGeometry()
-        margin = 4
-        target_x = self._preferred_pos.x()
-        target_y = self._preferred_pos.y()
-        w = max(self.width(), self.sizeHint().width())
-        h = max(self.height(), self.sizeHint().height())
 
-        max_x = max(geo.left() + margin, geo.right() - w - margin)
-        max_y = max(geo.top() + margin, geo.bottom() - h - margin)
-        clamped_x = max(geo.left() + margin, min(target_x, max_x))
-        clamped_y = max(geo.top() + margin, min(target_y, max_y))
-        if self.x() != clamped_x or self.y() != clamped_y:
-            self.move(clamped_x, clamped_y)
+        clamped_x, clamped_y, dock, win_x, win_y = compute_overlay_f9_placement(
+            card_x=self._preferred_pos.x(),
+            card_y=self._preferred_pos.y(),
+            card_w=card_w,
+            card_h=card_h,
+            menu_h=menu_h,
+            gap=gap,
+            screen_geo=screen.geometry(),
+            locked=self._locked,
+        )
+        if update_preferred:
+            self._preferred_pos = QPoint(clamped_x, clamped_y)
+        self._unlock_dock = sync_f9_drawer_dock(
+            self._root_layout, self._card, self._unlock_bar, self._unlock_dock, dock
+        )
+        self.adjustSize()
+        if self.x() != win_x or self.y() != win_y:
+            self.move(win_x, win_y)
+
+    def _ensure_within_screen_bounds(self) -> None:
+        self._sync_window_geometry(update_preferred=False)
 
     def _sync_footer_visibility(self) -> None:
         show_restore = bool(
@@ -1161,7 +1165,7 @@ class OverlayWindow(QWidget):
             and self._last_snapshot.total_matches == 0
         )
         self._restore_badge.setVisible(show_restore)
-        self._footer_bar.setVisible(show_restore or not self._locked)
+        self._footer_bar.setVisible(show_restore)
 
     def _apply_visibility(self) -> None:
         if (not self._game_active or self._game_minimized) and self._locked:
@@ -1357,27 +1361,28 @@ class OverlayWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self._locked and event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_card_offset = (
+                event.globalPosition().toPoint() - self._current_card_global_top_left()
+            )
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if not self._locked and self._drag_offset is not None:
-            new_pos = event.globalPosition().toPoint() - self._drag_offset
-            self.move(new_pos)
+        if not self._locked and self._drag_card_offset is not None:
+            self._preferred_pos = event.globalPosition().toPoint() - self._drag_card_offset
+            self._sync_window_geometry(update_preferred=True)
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if not self._locked and self._drag_offset is not None:
-            self._drag_offset = None
+        if not self._locked and self._drag_card_offset is not None:
+            self._drag_card_offset = None
             self.setCursor(Qt.CursorShape.OpenHandCursor)
-            pos = self.pos()
-            self._preferred_pos = QPoint(pos.x(), pos.y())
-            self.position_changed.emit(pos.x(), pos.y())
+            self._sync_window_geometry(update_preferred=True)
+            self.position_changed.emit(self._preferred_pos.x(), self._preferred_pos.y())
             event.accept()
             return
         super().mouseReleaseEvent(event)

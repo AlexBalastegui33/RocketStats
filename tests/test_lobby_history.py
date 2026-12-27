@@ -539,3 +539,99 @@ def test_format_last_seen_label_and_lobby_overlay_renders_recency(qapp: QApplica
         assert seen_2 is None
     finally:
         win.close()
+
+
+# ---- 8. Recent Players external F9 menu, screen-edge flush snap, & auto-flip ----
+def test_lobby_overlay_external_f9_menu_flips_and_preserves_true_card_size(
+    qapp: QApplication,
+) -> None:
+    from PySide6.QtCore import QRect
+    from src.ui.lobby_history_window import compute_lobby_window_placement
+
+    del qapp
+    screen = QRect(0, 0, 2560, 1440)
+    card_w, card_h, menu_h, gap = 292, 150, 62, 4
+
+    # Top-left flush: menu fits below -> dock="bottom", card anchored at (0, 0)
+    cx, cy, dock, wx, wy = compute_lobby_window_placement(
+        card_x=0, card_y=0, card_w=card_w, card_h=card_h,
+        menu_h=menu_h, gap=gap, screen_geo=screen, locked=False,
+    )
+    assert (cx, cy, dock, wx, wy) == (0, 0, "bottom", 0, 0)
+
+    # Bottom-left flush: menu would overflow below 1440 -> auto-flips to "top"!
+    # Card stays 0px flush at y=1290 (1290+150=1440), window starts at y=1290-66=1224.
+    cx, cy, dock, wx, wy = compute_lobby_window_placement(
+        card_x=-20, card_y=9999, card_w=card_w, card_h=card_h,
+        menu_h=menu_h, gap=gap, screen_geo=screen, locked=False,
+    )
+    assert (cx, cy) == (0, 1440 - card_h)
+    assert dock == "top"
+    assert (wx, wy) == (0, 1440 - card_h - (menu_h + gap))
+
+    # Locked at same bottom-left coordinate -> card stays pixel-identical at (0, 1290)
+    cx_l, cy_l, dock_l, wx_l, wy_l = compute_lobby_window_placement(
+        card_x=cx, card_y=cy, card_w=card_w, card_h=card_h,
+        menu_h=menu_h, gap=gap, screen_geo=screen, locked=True,
+    )
+    assert (cx_l, cy_l, wx_l, wy_l) == (0, 1440 - card_h, 0, 1440 - card_h)
+
+    # Widget hierarchy: _unlock_frame is sibling of _card (NOT inside _card)
+    # and _card height never inflates when entering F9 edit mode!
+    win = LobbyHistoryWindow(locked=True, user_visible=True)
+    win.set_game_active(True)
+    try:
+        assert win._unlock_frame.parent() is win
+        win.set_locked(False)
+        unlocked_card_h = win._card.sizeHint().height()
+        assert win._unlock_frame.isHidden() is False
+        # When locked again with same preview content height, card doesn't contain unlock frame
+        assert win._card_layout.indexOf(win._unlock_frame) == -1
+        assert unlocked_card_h > 0
+    finally:
+        win.close()
+
+
+# ---- 9. Scoreboard OCR disabled by default on fresh install & legacy config update ----
+def test_scoreboard_ocr_disabled_by_default_and_migrated_on_update(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    import json
+
+    del qapp
+    # 1. Fresh install defaults to False
+    fresh = AppConfig()
+    assert fresh.scoreboard_ocr_enabled is False
+    assert fresh.ocr_default_off_migrated is True
+
+    # 2. Updating from an older config.json that had scoreboard_ocr_enabled=true (no migration flag)
+    legacy_path = tmp_path / "legacy_config.json"
+    legacy_path.write_text(
+        json.dumps({"scoreboard_ocr_enabled": True, "local_player_name": "Alex"}),
+        encoding="utf-8",
+    )
+    migrated = load_config(legacy_path)
+    assert migrated.scoreboard_ocr_enabled is False
+    assert migrated.ocr_default_off_migrated is True
+
+    # 3. Once user explicitly turns OCR ON and saves, it stays ON across reloads
+    migrated.scoreboard_ocr_enabled = True
+    save_config(migrated, legacy_path)
+    reloaded = load_config(legacy_path)
+    assert reloaded.scoreboard_ocr_enabled is True
+
+    # 4. SettingsPageWidget toggle works & emits signal
+    db = TrackerDatabase(tmp_path / "tracker.db")
+    try:
+        dash = DashboardWindow(db, scoreboard_ocr_enabled=False)
+        emitted: list[bool] = []
+        dash.scoreboard_ocr_changed.connect(emitted.append)
+        assert dash._settings_page.scoreboard_ocr_enabled is False
+        assert dash._settings_page._ocr_toggle_btn.text() == "Desactivado"
+        dash._settings_page._ocr_toggle_btn.click()
+        assert dash._settings_page.scoreboard_ocr_enabled is True
+        assert dash._settings_page._ocr_toggle_btn.text() == "Activado"
+        assert emitted == [True]
+        dash.close()
+    finally:
+        db.close()

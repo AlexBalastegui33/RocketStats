@@ -31,6 +31,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -85,6 +86,11 @@ from src.system.input_binding import (
 from src.system.update_checker import get_installed_version
 from src.telemetry_database import MatchTelemetryDatabase
 from src.ui.club_page import ClubPageWidget
+from src.ui.smooth_scroll import (
+    configure_fast_table_headers,
+    install_smooth_scroll,
+    resize_table_columns_once,
+)
 from src.ui.stats_page import StatsPageWidget
 from src.ui.tray import create_tray_icon
 
@@ -951,6 +957,10 @@ class PlayersH2HWidget(QWidget):
         self._rel_buttons: dict[PlayerRelation | None, QPushButton] = {}
         self._pl_buttons: dict[int | None, QPushButton] = {}
         self._extra_pl_filter_actions: dict[int, QAction] = {}
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(130)
+        self._search_debounce.timeout.connect(self.refresh_data)
 
         self._build_ui()
         self._sync_filter_checks()
@@ -985,7 +995,7 @@ class PlayersH2HWidget(QWidget):
         self._search_edit.setPlaceholderText("Buscar por nickname o ID...")
         self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setMinimumWidth(220)
-        self._search_edit.textChanged.connect(lambda _t: self.refresh_data())
+        self._search_edit.textChanged.connect(lambda _t: self._search_debounce.start())
         f_layout.addWidget(self._search_edit, 1)
 
         rel_bar = QFrame(filter_card)
@@ -1081,14 +1091,12 @@ class PlayersH2HWidget(QWidget):
         self._players_table.verticalHeader().setDefaultSectionSize(34)
         self._players_table.currentCellChanged.connect(self._on_player_row_changed)
 
-        phdr = self._players_table.horizontalHeader()
-        phdr.setHighlightSections(False)
-        phdr.setStretchLastSection(False)
-        phdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        phdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        phdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        phdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        phdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        configure_fast_table_headers(
+            self._players_table,
+            stretch_cols=(0,),
+            stretch_last=False,
+        )
+        install_smooth_scroll(self._players_table, rows_per_notch=1.25, duration_ms=200)
         list_v.addWidget(self._players_table, 1)
 
         self._empty_players_lbl = QLabel(
@@ -1156,14 +1164,12 @@ class PlayersH2HWidget(QWidget):
         self._enc_table.verticalHeader().setVisible(False)
         self._enc_table.verticalHeader().setDefaultSectionSize(30)
 
-        ehdr = self._enc_table.horizontalHeader()
-        ehdr.setHighlightSections(False)
-        ehdr.setStretchLastSection(True)
-        ehdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        ehdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        ehdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        ehdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        ehdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        configure_fast_table_headers(
+            self._enc_table,
+            stretch_cols=(4,),
+            stretch_last=True,
+        )
+        install_smooth_scroll(self._enc_table, rows_per_notch=1.25, duration_ms=200)
         det_v.addWidget(self._enc_table, 1)
 
         self._empty_det_lbl = QLabel("Elige un jugador de la lista para ver su historial H2H.", detail_card)
@@ -1200,16 +1206,20 @@ class PlayersH2HWidget(QWidget):
             act.setChecked(pid == self._playlist_filter)
 
     def refresh_data(self) -> None:
+        self._search_debounce.stop()
         search = self._search_edit.text().strip()
-        # Global KPIs for current playlist filter (ignoring search/relation so overview stays informative)
+        # Global KPIs for current playlist filter (reuse directly when relation & search are empty!)
         all_for_kpi = self._db.get_all_players_h2h_summary(playlist_id=self._playlist_filter)
         self._render_kpis(all_for_kpi)
 
-        self._summaries = self._db.get_all_players_h2h_summary(
-            playlist_id=self._playlist_filter,
-            relation=self._relation_filter,
-            search=search,
-        )
+        if self._relation_filter is None and not search:
+            self._summaries = all_for_kpi
+        else:
+            self._summaries = self._db.get_all_players_h2h_summary(
+                playlist_id=self._playlist_filter,
+                relation=self._relation_filter,
+                search=search,
+            )
         self._render_players_table()
 
     def _render_kpis(self, summaries: list[PlayerHistorySummary]) -> None:
@@ -1260,6 +1270,7 @@ class PlayersH2HWidget(QWidget):
 
     def _render_players_table(self) -> None:
         self._players_table.blockSignals(True)
+        self._players_table.setUpdatesEnabled(False)
         try:
             self._list_title.setText(f"Jugadores más frecuentes ({len(self._summaries)})")
             has_rows = len(self._summaries) > 0
@@ -1312,6 +1323,7 @@ class PlayersH2HWidget(QWidget):
                 self._players_table.setItem(r_idx, 4, last_item)
 
             if has_rows:
+                resize_table_columns_once(self._players_table, stretch_cols=(0,))
                 if selected_row < 0:
                     selected_row = 0
                 self._players_table.selectRow(selected_row)
@@ -1319,6 +1331,7 @@ class PlayersH2HWidget(QWidget):
             else:
                 self._selected_player_id = None
         finally:
+            self._players_table.setUpdatesEnabled(True)
             self._players_table.blockSignals(False)
 
         self._render_selected_detail()
@@ -1379,15 +1392,21 @@ class PlayersH2HWidget(QWidget):
         else:
             shown = encounters
 
-        self._enc_table.setRowCount(len(shown))
-        has_enc = len(shown) > 0
-        self._enc_table.setVisible(has_enc)
-        self._empty_det_lbl.setVisible(not has_enc)
+        self._enc_table.setUpdatesEnabled(False)
+        try:
+            self._enc_table.setRowCount(len(shown))
+            has_enc = len(shown) > 0
+            self._enc_table.setVisible(has_enc)
+            self._empty_det_lbl.setVisible(not has_enc)
 
-        mono = QFont("Cascadia Mono", 8.2)
-        mono_bold = QFont("Cascadia Mono", 8.2, QFont.Weight.Bold)
-        for idx, enc in enumerate(shown):
-            self._populate_encounter_row(idx, enc, mono, mono_bold)
+            mono = QFont("Cascadia Mono", 8.2)
+            mono_bold = QFont("Cascadia Mono", 8.2, QFont.Weight.Bold)
+            for idx, enc in enumerate(shown):
+                self._populate_encounter_row(idx, enc, mono, mono_bold)
+            if has_enc:
+                resize_table_columns_once(self._enc_table, stretch_cols=(4,))
+        finally:
+            self._enc_table.setUpdatesEnabled(True)
 
     def _populate_encounter_row(
         self,
@@ -1427,13 +1446,49 @@ class PlayersH2HWidget(QWidget):
 
 
 class SettingsPageWidget(QWidget):
-    """Extensible desktop Configuración page (currently Recent Players hold-to-show binding)."""
+    """Dense 2x2 desktop Configuración page mirroring every System Tray & overlay setting."""
 
     lobby_hold_binding_changed = Signal(str)
+    scoreboard_ocr_changed = Signal(bool)
+    toggle_expand_requested = Signal()
+    toggle_lock_requested = Signal()
+    auto_hide_changed = Signal(bool)
+    autostart_changed = Signal(bool)
+    debug_mode_changed = Signal(bool)
+    playlist_auto_requested = Signal()
+    playlist_selected_requested = Signal(int)
+    restore_session_requested = Signal()
+    new_session_requested = Signal()
+    configure_bridge_requested = Signal()
+    setup_stats_api_requested = Signal()
+    check_updates_requested = Signal()
+    open_data_folder_requested = Signal()
+    open_logs_requested = Signal()
 
-    def __init__(self, *, lobby_hold_binding: str = "", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        lobby_hold_binding: str = "",
+        scoreboard_ocr_enabled: bool = False,
+        expand_hotkey: str = "F8",
+        lock_hotkey: str = "F9",
+        restore_hotkey: str = "F10",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._binding: str = lobby_hold_binding.strip()
+        self._scoreboard_ocr_enabled: bool = bool(scoreboard_ocr_enabled)
+        self._expanded: bool = False
+        self._locked: bool = True
+        self._auto_hide: bool = False
+        self._autostart_enabled: bool = False
+        self._debug_mode: bool = False
+        self._auto_detect_playlist: bool = True
+        self._active_playlist_id: int = 11
+        self._can_restore_previous: bool = False
+        self._expand_hotkey = expand_hotkey
+        self._lock_hotkey = lock_hotkey
+        self._restore_hotkey = restore_hotkey
         self._capturing: bool = False
         self._installed_filter_target: QObject | None = None
 
@@ -1443,104 +1498,549 @@ class SettingsPageWidget(QWidget):
 
         self._build_ui()
         self._refresh_binding_display()
+        self._refresh_all_toggles()
+
+    @staticmethod
+    def _make_section_card(title: str, parent: QWidget) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame(parent)
+        card.setObjectName("dashCard")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(6)
+        eyebrow = QLabel(title, card)
+        eyebrow.setObjectName("cardEyebrow")
+        v.addWidget(eyebrow)
+        return card, v
+
+    @staticmethod
+    def _add_divider(layout: QVBoxLayout, parent: QWidget) -> None:
+        line = QFrame(parent)
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background-color: {BORDER_SUBTLE}; border: none;")
+        layout.addWidget(line)
+
+    @staticmethod
+    def _make_setting_row(
+        parent: QWidget,
+        label: str,
+        control: QWidget,
+        *,
+        hint: str = "",
+        tooltip: str = "",
+    ) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 2)
+        row.setSpacing(10)
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(1)
+        lbl = QLabel(label, parent)
+        lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 8.8pt; font-weight: 600;")
+        if tooltip:
+            lbl.setToolTip(tooltip)
+        left.addWidget(lbl)
+        if hint:
+            sub = QLabel(hint, parent)
+            sub.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 7.5pt;")
+            if tooltip:
+                sub.setToolTip(tooltip)
+            left.addWidget(sub)
+        row.addLayout(left, 1)
+        row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    @staticmethod
+    def _style_toggle_pill(
+        btn: QPushButton,
+        active: bool,
+        *,
+        on_text: str = "Activado",
+        off_text: str = "Desactivado",
+        accent_on: str = COLOR_POS,
+    ) -> None:
+        btn.blockSignals(True)
+        btn.setChecked(active)
+        btn.setText(on_text if active else off_text)
+        qc = QColor(accent_on)
+        if active:
+            btn.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: rgba({qc.red()}, {qc.green()}, {qc.blue()}, 44);
+                    color: {accent_on};
+                    border: 1px solid rgba({qc.red()}, {qc.green()}, {qc.blue()}, 145);
+                    border-radius: 6px;
+                    padding: 0px 10px;
+                    font-size: 8.1pt;
+                    font-weight: 700;
+                }}
+                QPushButton:hover {{
+                    background-color: rgba({qc.red()}, {qc.green()}, {qc.blue()}, 68);
+                }}
+                """
+            )
+        else:
+            btn.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: {BG_ELEVATED};
+                    color: {TEXT_SECONDARY};
+                    border: 1px solid {BORDER_STRONG};
+                    border-radius: 6px;
+                    padding: 0px 10px;
+                    font-size: 8.1pt;
+                    font-weight: 600;
+                }}
+                QPushButton:hover {{
+                    background-color: {BG_HOVER};
+                    color: {TEXT_PRIMARY};
+                }}
+                """
+            )
+        btn.blockSignals(False)
+
+    def _make_toggle_btn(self, parent: QWidget, tooltip: str = "") -> QPushButton:
+        btn = QPushButton("Desactivado", parent)
+        btn.setCheckable(True)
+        btn.setFixedHeight(26)
+        btn.setMinimumWidth(104)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            btn.setToolTip(tooltip)
+        return btn
+
+    def _make_action_btn(
+        self, text: str, parent: QWidget, *, primary: bool = False, tooltip: str = ""
+    ) -> QPushButton:
+        btn = QPushButton(text, parent)
+        btn.setObjectName("primaryActionBtn" if primary else "ghostBtn")
+        btn.setFixedHeight(26)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            btn.setToolTip(tooltip)
+        return btn
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(14)
+        root.setSpacing(10)
 
-        # Page header
-        hdr_box = QVBoxLayout()
-        hdr_box.setSpacing(2)
+        # Compact page header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
         title = QLabel("Configuración", self)
         title.setObjectName("settingsPageTitle")
-        hdr_box.addWidget(title)
+        hdr.addWidget(title)
         sub = QLabel(
-            "Ajusta los controles y preferencias de los overlays. Se guardan automáticamente.",
+            "Todos los ajustes de overlays, sesión, conexión y sistema · sincronizados con la bandeja",
             self,
         )
         sub.setObjectName("mutedCaption")
-        hdr_box.addWidget(sub)
-        root.addLayout(hdr_box)
+        hdr.addWidget(sub, 1, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(hdr)
 
-        # Card 1: Overlay de Rivales y Compañeros (Recent Players)
-        lobby_card = QFrame(self)
-        lobby_card.setObjectName("dashCard")
-        card_v = QVBoxLayout(lobby_card)
-        card_v.setContentsMargins(18, 16, 18, 16)
-        card_v.setSpacing(12)
+        # Dense 2x2 Grid of grouped setting cards
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
 
-        sec_eyebrow = QLabel("OVERLAY DE RIVALES Y COMPAÑEROS (RECENT PLAYERS)", lobby_card)
-        sec_eyebrow.setObjectName("cardEyebrow")
-        card_v.addWidget(sec_eyebrow)
+        # ---- Card 1 (0,0): OVERLAYS Y CONTROLES ----
+        ov_card, ov_v = self._make_section_card("OVERLAYS Y CONTROLES", self)
 
-        row = QHBoxLayout()
-        row.setSpacing(14)
-
-        left = QVBoxLayout()
-        left.setSpacing(3)
-        lbl_title = QLabel("Mostrar overlay al mantener pulsado", lobby_card)
-        lbl_title.setObjectName("sectionTitle")
-        left.addWidget(lbl_title)
-        lbl_desc = QLabel(
-            "Mientras mantengas pulsada esta tecla o botón del mando durante un partido, "
-            "se mostrará el historial del lobby actual.",
-            lobby_card,
+        self._expand_btn = self._make_toggle_btn(
+            ov_card, f"Alterna vista compacta o expandida con gráfica ({self._expand_hotkey})"
         )
-        lbl_desc.setObjectName("mutedCaption")
-        lbl_desc.setWordWrap(True)
-        left.addWidget(lbl_desc)
-        row.addLayout(left, 1)
+        self._expand_btn.clicked.connect(lambda _c=False: self.toggle_expand_requested.emit())
+        ov_v.addLayout(
+            self._make_setting_row(
+                ov_card,
+                f"Expandir / Contraer ({self._expand_hotkey})",
+                self._expand_btn,
+                hint="Muestra gráfica de sesión y últimos partidos",
+            )
+        )
+        self._add_divider(ov_v, ov_card)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
+        self._lock_btn = self._make_toggle_btn(
+            ov_card, f"Bloquea o desbloquea posición y tamaño de todos los overlays ({self._lock_hotkey})"
+        )
+        self._lock_btn.clicked.connect(lambda _c=False: self.toggle_lock_requested.emit())
+        ov_v.addLayout(
+            self._make_setting_row(
+                ov_card,
+                f"Posición y tamaño ({self._lock_hotkey})",
+                self._lock_btn,
+                hint="Desbloquea para mover, escalar u ocultar overlays",
+            )
+        )
+        self._add_divider(ov_v, ov_card)
 
-        self._binding_pill = QLabel("Sin asignar", lobby_card)
+        self._auto_hide_btn = self._make_toggle_btn(
+            ov_card, "Oculta el overlay mientras estás dentro de un partido"
+        )
+        self._auto_hide_btn.clicked.connect(self._on_auto_hide_toggled)
+        ov_v.addLayout(
+            self._make_setting_row(
+                ov_card,
+                "Auto-ocultar en partido",
+                self._auto_hide_btn,
+                hint="Esconde los overlays durante la jugada activa",
+            )
+        )
+        self._add_divider(ov_v, ov_card)
+
+        # Compact inline Hold-to-Show Recent Players binding
+        hold_box = QVBoxLayout()
+        hold_box.setContentsMargins(0, 2, 0, 2)
+        hold_box.setSpacing(5)
+        hold_top = QHBoxLayout()
+        hold_top.setSpacing(6)
+        hold_lbl = QLabel("Mantener para ver Recent Players", ov_card)
+        hold_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 8.8pt; font-weight: 600;")
+        hold_lbl.setToolTip(
+            "Recomendación: asigna el mismo botón del marcador (teclado o mando)."
+        )
+        hold_top.addWidget(hold_lbl, 1)
+        hold_box.addLayout(hold_top)
+
+        hold_ctrls = QHBoxLayout()
+        hold_ctrls.setSpacing(6)
+        self._binding_pill = QLabel("Sin asignar", ov_card)
         self._binding_pill.setObjectName("bindingPill")
         self._binding_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._binding_pill.setMinimumWidth(156)
-        self._binding_pill.setFixedHeight(32)
-        controls.addWidget(self._binding_pill)
+        self._binding_pill.setFixedHeight(26)
+        hold_ctrls.addWidget(self._binding_pill, 1)
 
-        self._assign_btn = QPushButton("Asignar botón", lobby_card)
+        self._assign_btn = QPushButton("Asignar", ov_card)
         self._assign_btn.setObjectName("primaryActionBtn")
-        self._assign_btn.setFixedHeight(32)
+        self._assign_btn.setFixedHeight(26)
         self._assign_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._assign_btn.clicked.connect(self._toggle_capture)
-        controls.addWidget(self._assign_btn)
+        hold_ctrls.addWidget(self._assign_btn)
 
-        self._clear_btn = QPushButton("Quitar", lobby_card)
+        self._clear_btn = QPushButton("Quitar", ov_card)
         self._clear_btn.setObjectName("ghostBtn")
-        self._clear_btn.setFixedHeight(32)
+        self._clear_btn.setFixedHeight(26)
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._clear_btn.clicked.connect(self._clear_binding)
-        controls.addWidget(self._clear_btn)
+        hold_ctrls.addWidget(self._clear_btn)
+        hold_box.addLayout(hold_ctrls)
 
-        row.addLayout(controls, 0)
-        card_v.addLayout(row)
+        hold_hint = QLabel("Tip: asigna tu botón de marcador (teclado o mando)", ov_card)
+        hold_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 7.4pt;")
+        hold_box.addWidget(hold_hint)
+        ov_v.addLayout(hold_box)
+        ov_v.addStretch(1)
+        grid.addWidget(ov_card, 0, 0)
 
-        # Helpful recommendation note
-        note_box = QFrame(lobby_card)
-        note_box.setObjectName("settingsHintBox")
-        note_lay = QHBoxLayout(note_box)
-        note_lay.setContentsMargins(12, 9, 12, 9)
-        note_lbl = QLabel(
-            "Recomendación: asigna el mismo botón que utilizas para abrir el marcador dentro "
-            "del partido (teclado o mando). Así verás el overlay de rivales y compañeros "
-            "justo cada vez que consultes el marcador.",
-            note_box,
+        # ---- Card 2 (0,1): SESIÓN Y PLAYLIST ACTIVA ----
+        ses_card, ses_v = self._make_section_card("SESIÓN Y PLAYLIST ACTIVA", self)
+
+        self._playlist_combo = QComboBox(ses_card)
+        self._playlist_combo.setObjectName("settingsCombo")
+        self._playlist_combo.setFixedHeight(28)
+        self._playlist_combo.setMinimumWidth(185)
+        self._playlist_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._playlist_combo.addItem("Auto (última jugada)", None)
+        for pid in CORE_PLAYLIST_IDS:
+            self._playlist_combo.addItem(PLAYLISTS[pid].display_name, pid)
+        for pid in EXTRA_PLAYLIST_IDS:
+            self._playlist_combo.addItem(PLAYLISTS[pid].display_name, pid)
+        self._playlist_combo.currentIndexChanged.connect(self._on_playlist_combo_changed)
+        ses_v.addLayout(
+            self._make_setting_row(
+                ses_card,
+                "Playlist activa del overlay",
+                self._playlist_combo,
+                hint="Detecta automáticamente o fija un modo",
+            )
         )
-        note_lbl.setObjectName("settingsHintText")
-        note_lbl.setWordWrap(True)
-        note_lay.addWidget(note_lbl)
-        card_v.addWidget(note_box)
+        self._add_divider(ses_v, ses_card)
 
-        root.addWidget(lobby_card)
+        self._restore_session_btn = self._make_action_btn(
+            f"Restaurar ({self._restore_hotkey})",
+            ses_card,
+            tooltip="Restaura la sesión anterior si acabas de reiniciar Rocket League",
+        )
+        self._restore_session_btn.clicked.connect(
+            lambda _c=False: self.restore_session_requested.emit()
+        )
+        ses_v.addLayout(
+            self._make_setting_row(
+                ses_card,
+                "Restaurar última sesión",
+                self._restore_session_btn,
+                hint="Disponible al abrir una sesión vacía tras reiniciar RL",
+            )
+        )
+        self._add_divider(ses_v, ses_card)
+
+        self._new_session_btn = self._make_action_btn(
+            "Nueva sesión",
+            ses_card,
+            tooltip="Cierra la sesión actual y empieza un contador limpio",
+        )
+        self._new_session_btn.clicked.connect(
+            lambda _c=False: self.new_session_requested.emit()
+        )
+        ses_v.addLayout(
+            self._make_setting_row(
+                ses_card,
+                "Reiniciar contador de sesión",
+                self._new_session_btn,
+                hint="Empieza una nueva sesión manteniendo el historial",
+            )
+        )
+        ses_v.addStretch(1)
+        grid.addWidget(ses_card, 0, 1)
+
+        # ---- Card 3 (1,0): CONEXIÓN Y DETECCIÓN ----
+        con_card, con_v = self._make_section_card("CONEXIÓN Y DETECCIÓN", self)
+
+        self._bridge_btn = self._make_action_btn(
+            "Configurar...",
+            con_card,
+            primary=True,
+            tooltip="Configura tu servidor MMR privado (PsyNet Bridge) e ID de jugador",
+        )
+        self._bridge_btn.clicked.connect(
+            lambda _c=False: self.configure_bridge_requested.emit()
+        )
+        con_v.addLayout(
+            self._make_setting_row(
+                con_card,
+                "Servidor MMR privado (PsyNet)",
+                self._bridge_btn,
+                hint="Fuente principal de MMR en solo y en party",
+            )
+        )
+        self._add_divider(con_v, con_card)
+
+        self._stats_api_btn = self._make_action_btn(
+            "Activar / Verificar",
+            con_card,
+            tooltip="Verifica o habilita TAStatsAPI.ini para telemetría oficial de Rocket League",
+        )
+        self._stats_api_btn.clicked.connect(
+            lambda _c=False: self.setup_stats_api_requested.emit()
+        )
+        con_v.addLayout(
+            self._make_setting_row(
+                con_card,
+                "Stats API de Rocket League",
+                self._stats_api_btn,
+                hint="Habilita TAStatsAPI.ini (EAC-safe, sin inyección)",
+            )
+        )
+        self._add_divider(con_v, con_card)
+
+        self._ocr_toggle_btn = self._make_toggle_btn(
+            con_card,
+            "Desactivado por defecto. Lee el MMR del marcador post-partido como respaldo.",
+        )
+        self._ocr_toggle_btn.setObjectName("ocrToggleBtn")
+        self._ocr_toggle_btn.clicked.connect(self._on_ocr_toggled)
+        con_v.addLayout(
+            self._make_setting_row(
+                con_card,
+                "Confirmar MMR en marcador (OCR)",
+                self._ocr_toggle_btn,
+                hint="Desactivado por defecto · respaldo visual opcional",
+            )
+        )
+        self._add_divider(con_v, con_card)
+
+        self._debug_btn = self._make_toggle_btn(
+            con_card, "Muestra mensajes de diagnóstico en el panel F8 expandido"
+        )
+        self._debug_btn.clicked.connect(self._on_debug_toggled)
+        con_v.addLayout(
+            self._make_setting_row(
+                con_card,
+                "Modo debug (fallos en F8)",
+                self._debug_btn,
+                hint="Muestra avisos técnicos dentro del overlay expandido",
+            )
+        )
+        con_v.addStretch(1)
+        grid.addWidget(con_card, 1, 0)
+
+        # ---- Card 4 (1,1): SISTEMA Y MANTENIMIENTO ----
+        sys_card, sys_v = self._make_section_card("SISTEMA Y MANTENIMIENTO", self)
+
+        self._autostart_btn = self._make_toggle_btn(
+            sys_card, "Inicia RocketStats automáticamente en reposo al arrancar Windows"
+        )
+        self._autostart_btn.clicked.connect(self._on_autostart_toggled)
+        sys_v.addLayout(
+            self._make_setting_row(
+                sys_card,
+                "Iniciar con Windows",
+                self._autostart_btn,
+                hint="Arranca en bandeja con ~0% CPU hasta abrir RL",
+            )
+        )
+        self._add_divider(sys_v, sys_card)
+
+        self._updates_btn = self._make_action_btn(
+            "Comprobar...",
+            sys_card,
+            primary=True,
+            tooltip="Busca nuevas versiones en GitHub Releases",
+        )
+        self._updates_btn.clicked.connect(
+            lambda _c=False: self.check_updates_requested.emit()
+        )
+        sys_v.addLayout(
+            self._make_setting_row(
+                sys_card,
+                "Actualizaciones",
+                self._updates_btn,
+                hint="Comprueba si existe una versión más reciente",
+            )
+        )
+        self._add_divider(sys_v, sys_card)
+
+        self._data_folder_btn = self._make_action_btn(
+            "Abrir carpeta",
+            sys_card,
+            tooltip="Abre la carpeta donde se guardan config.json y las bases de datos SQLite",
+        )
+        self._data_folder_btn.clicked.connect(
+            lambda _c=False: self.open_data_folder_requested.emit()
+        )
+        sys_v.addLayout(
+            self._make_setting_row(
+                sys_card,
+                "Carpeta de datos (BD / config)",
+                self._data_folder_btn,
+                hint="Acceso directo a tracker.db, telemetría y config.json",
+            )
+        )
+        self._add_divider(sys_v, sys_card)
+
+        self._logs_btn = self._make_action_btn(
+            "Abrir logs",
+            sys_card,
+            tooltip="Abre rocketstats.log para revisar incidencias",
+        )
+        self._logs_btn.clicked.connect(
+            lambda _c=False: self.open_logs_requested.emit()
+        )
+        sys_v.addLayout(
+            self._make_setting_row(
+                sys_card,
+                "Archivo de logs (diagnóstico)",
+                self._logs_btn,
+                hint="Registro detallado de eventos y sesiones",
+            )
+        )
+        sys_v.addStretch(1)
+        grid.addWidget(sys_card, 1, 1)
+
+        root.addLayout(grid)
         root.addStretch(1)
 
     @property
     def binding(self) -> str:
         return self._binding
+
+    @property
+    def scoreboard_ocr_enabled(self) -> bool:
+        return self._scoreboard_ocr_enabled
+
+    def set_scoreboard_ocr_enabled(self, enabled: bool, *, emit: bool = False) -> None:
+        new_val = bool(enabled)
+        changed = new_val != self._scoreboard_ocr_enabled
+        self._scoreboard_ocr_enabled = new_val
+        self._refresh_ocr_display()
+        if emit and changed:
+            self.scoreboard_ocr_changed.emit(self._scoreboard_ocr_enabled)
+
+    def sync_state(
+        self,
+        *,
+        expanded: bool,
+        locked: bool,
+        auto_hide: bool,
+        autostart_enabled: bool,
+        scoreboard_ocr_enabled: bool,
+        debug_mode: bool,
+        auto_detect_playlist: bool,
+        active_playlist_id: int,
+        can_restore_previous: bool,
+    ) -> None:
+        self._expanded = bool(expanded)
+        self._locked = bool(locked)
+        self._auto_hide = bool(auto_hide)
+        self._autostart_enabled = bool(autostart_enabled)
+        self._scoreboard_ocr_enabled = bool(scoreboard_ocr_enabled)
+        self._debug_mode = bool(debug_mode)
+        self._auto_detect_playlist = bool(auto_detect_playlist)
+        self._active_playlist_id = int(active_playlist_id)
+        self._can_restore_previous = bool(can_restore_previous)
+        self._refresh_all_toggles()
+
+    def _refresh_all_toggles(self) -> None:
+        self._style_toggle_pill(
+            self._expand_btn,
+            self._expanded,
+            on_text="Expandido",
+            off_text="Compacto",
+            accent_on=ACCENT_BLUE,
+        )
+        self._style_toggle_pill(
+            self._lock_btn,
+            not self._locked,
+            on_text="Editando",
+            off_text="Bloqueado",
+            accent_on=COLOR_MVP,
+        )
+        self._style_toggle_pill(self._auto_hide_btn, self._auto_hide)
+        self._style_toggle_pill(self._autostart_btn, self._autostart_enabled)
+        self._style_toggle_pill(self._debug_btn, self._debug_mode, accent_on=ACCENT_BLUE)
+        self._refresh_ocr_display()
+
+        self._restore_session_btn.setEnabled(self._can_restore_previous)
+
+        target_data = None if self._auto_detect_playlist else self._active_playlist_id
+        self._playlist_combo.blockSignals(True)
+        idx = self._playlist_combo.findData(target_data)
+        self._playlist_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._playlist_combo.blockSignals(False)
+
+    def _on_ocr_toggled(self, checked: bool) -> None:
+        self.set_scoreboard_ocr_enabled(checked, emit=True)
+
+    def _on_auto_hide_toggled(self, checked: bool) -> None:
+        self._auto_hide = bool(checked)
+        self._style_toggle_pill(self._auto_hide_btn, self._auto_hide)
+        self.auto_hide_changed.emit(self._auto_hide)
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        self._autostart_enabled = bool(checked)
+        self._style_toggle_pill(self._autostart_btn, self._autostart_enabled)
+        self.autostart_changed.emit(self._autostart_enabled)
+
+    def _on_debug_toggled(self, checked: bool) -> None:
+        self._debug_mode = bool(checked)
+        self._style_toggle_pill(self._debug_btn, self._debug_mode, accent_on=ACCENT_BLUE)
+        self.debug_mode_changed.emit(self._debug_mode)
+
+    def _on_playlist_combo_changed(self, idx: int) -> None:
+        data = self._playlist_combo.itemData(idx)
+        if data is None:
+            self._auto_detect_playlist = True
+            self.playlist_auto_requested.emit()
+        elif isinstance(data, int):
+            self._auto_detect_playlist = False
+            self._active_playlist_id = data
+            self.playlist_selected_requested.emit(data)
+
+    def _refresh_ocr_display(self) -> None:
+        self._style_toggle_pill(self._ocr_toggle_btn, self._scoreboard_ocr_enabled)
 
     @property
     def is_capturing(self) -> bool:
@@ -1650,7 +2150,22 @@ class DashboardWindow(QMainWindow):
     """Minimalist dark desktop analytics window for RocketStats."""
 
     lobby_hold_binding_changed = Signal(str)
+    scoreboard_ocr_changed = Signal(bool)
     club_config_changed = Signal(object)  # emits ClubConfig
+    toggle_expand_requested = Signal()
+    toggle_lock_requested = Signal()
+    auto_hide_changed = Signal(bool)
+    autostart_changed = Signal(bool)
+    debug_mode_changed = Signal(bool)
+    playlist_auto_requested = Signal()
+    playlist_selected_requested = Signal(int)
+    restore_session_requested = Signal()
+    new_session_requested = Signal()
+    configure_bridge_requested = Signal()
+    setup_stats_api_requested = Signal()
+    check_updates_requested = Signal()
+    open_data_folder_requested = Signal()
+    open_logs_requested = Signal()
 
     def __init__(
         self,
@@ -1660,6 +2175,7 @@ class DashboardWindow(QMainWindow):
         initial_playlist_id: int = 11,
         player_name: str = "",
         lobby_hold_binding: str = "",
+        scoreboard_ocr_enabled: bool = False,
         club_config: ClubConfig | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -1669,6 +2185,7 @@ class DashboardWindow(QMainWindow):
         self._playlist_id = initial_playlist_id
         self._player_name = player_name.strip()
         self._lobby_hold_binding = lobby_hold_binding.strip()
+        self._scoreboard_ocr_enabled = bool(scoreboard_ocr_enabled)
         self._club_config: ClubConfig = club_config if club_config is not None else ClubConfig()
         self._range_days: int | None = 30
         self._selected_day: date | None = None
@@ -1679,6 +2196,7 @@ class DashboardWindow(QMainWindow):
         self._nav_buttons: dict[int, QPushButton] = {}
         self._active_page: int = 0
         self._sidebar_open: bool = False
+        self._dirty_pages: dict[int, bool] = {0: True, 1: True, 3: True, 4: True}
 
         self.setWindowTitle("RocketStats — Panel de Estadísticas")
         self.setWindowIcon(create_tray_icon(active=True))
@@ -2029,15 +2547,12 @@ class DashboardWindow(QMainWindow):
         self._table.setToolTip("Haz clic en un partido para abrir el inspector detallado")
         self._table.cellClicked.connect(self._on_overview_match_clicked)
 
-        hdr = self._table.horizontalHeader()
-        hdr.setHighlightSections(False)
-        hdr.setStretchLastSection(True)
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        configure_fast_table_headers(
+            self._table,
+            stretch_cols=(5,),
+            stretch_last=True,
+        )
+        install_smooth_scroll(self._table, rows_per_notch=1.25, duration_ms=200)
         matches_vbox.addWidget(self._table, 1)
 
         self._empty_matches_lbl = QLabel("Todavía no hay partidos guardados en esta vista.", matches_card)
@@ -2058,11 +2573,41 @@ class DashboardWindow(QMainWindow):
         # Page 2: Configuración
         self._settings_page = SettingsPageWidget(
             lobby_hold_binding=self._lobby_hold_binding,
+            scoreboard_ocr_enabled=self._scoreboard_ocr_enabled,
             parent=self._pages,
         )
         self._settings_page.lobby_hold_binding_changed.connect(
             self._on_lobby_hold_binding_changed
         )
+        self._settings_page.scoreboard_ocr_changed.connect(
+            self._on_scoreboard_ocr_changed
+        )
+        self._settings_page.toggle_expand_requested.connect(self.toggle_expand_requested.emit)
+        self._settings_page.toggle_lock_requested.connect(self.toggle_lock_requested.emit)
+        self._settings_page.auto_hide_changed.connect(self.auto_hide_changed.emit)
+        self._settings_page.autostart_changed.connect(self.autostart_changed.emit)
+        self._settings_page.debug_mode_changed.connect(self.debug_mode_changed.emit)
+        self._settings_page.playlist_auto_requested.connect(self.playlist_auto_requested.emit)
+        self._settings_page.playlist_selected_requested.connect(
+            self.playlist_selected_requested.emit
+        )
+        self._settings_page.restore_session_requested.connect(
+            self.restore_session_requested.emit
+        )
+        self._settings_page.new_session_requested.connect(self.new_session_requested.emit)
+        self._settings_page.configure_bridge_requested.connect(
+            self.configure_bridge_requested.emit
+        )
+        self._settings_page.setup_stats_api_requested.connect(
+            self.setup_stats_api_requested.emit
+        )
+        self._settings_page.check_updates_requested.connect(
+            self.check_updates_requested.emit
+        )
+        self._settings_page.open_data_folder_requested.connect(
+            self.open_data_folder_requested.emit
+        )
+        self._settings_page.open_logs_requested.connect(self.open_logs_requested.emit)
         self._pages.addWidget(self._settings_page)
 
         # Page 3: Estadísticas personales (telemetría, radar, clutch, medallas, récords, tendencias)
@@ -2136,6 +2681,31 @@ class DashboardWindow(QMainWindow):
             QLabel#settingsHintText {{
                 font-size: 8.5pt;
                 color: {TEXT_SECONDARY};
+            }}
+            QComboBox#settingsCombo {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_STRONG};
+                border-radius: 6px;
+                padding: 2px 10px;
+                font-size: 8.3pt;
+                font-weight: 600;
+            }}
+            QComboBox#settingsCombo:hover {{
+                background-color: {BG_HOVER};
+                border-color: rgba(96, 165, 250, 0.55);
+            }}
+            QComboBox#settingsCombo::drop-down {{
+                border: none;
+                width: 22px;
+            }}
+            QComboBox#settingsCombo QAbstractItemView {{
+                background-color: {BG_CARD};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_STRONG};
+                selection-background-color: {BG_HOVER};
+                selection-color: {ACCENT_BLUE};
+                outline: none;
             }}
             QPushButton#menuToggleBtn {{
                 background-color: {BG_CARD};
@@ -2423,7 +2993,7 @@ class DashboardWindow(QMainWindow):
             }}
             QTableWidget#matchesTable, QTableWidget#playersTable {{
                 background-color: {BG_CARD};
-                alternate-background-color: {BG_CARD};
+                alternate-background-color: #161D28;
                 selection-background-color: rgba(96, 165, 250, 0.14);
                 selection-color: {TEXT_PRIMARY};
                 border: none;
@@ -2432,9 +3002,14 @@ class DashboardWindow(QMainWindow):
                 outline: none;
             }}
             QTableWidget#matchesTable::item, QTableWidget#playersTable::item {{
-                background-color: transparent;
                 border-bottom: 1px solid rgba(255, 255, 255, 0.045);
                 padding: 4px 5px;
+            }}
+            QTableWidget#matchesTable::item:alternate, QTableWidget#playersTable::item:alternate {{
+                background-color: #161D28;
+            }}
+            QTableWidget#matchesTable::item:hover, QTableWidget#playersTable::item:hover {{
+                background-color: rgba(96, 165, 250, 0.07);
             }}
             QTableWidget#playersTable::item:selected {{
                 background-color: rgba(96, 165, 250, 0.16);
@@ -2512,12 +3087,32 @@ class DashboardWindow(QMainWindow):
         self._pl_bar.setVisible(page_index == 0)
         self._refresh_btn.setVisible(page_index in (0, 1, 3, 4))
         self._sync_tab_checks()
-        if page_index == 1:
+        if self._dirty_pages.get(page_index, False):
+            self._refresh_page_if_needed(page_index, jump_calendar=False)
+
+    def _refresh_page_if_needed(
+        self, page_index: int, *, jump_calendar: bool = False
+    ) -> None:
+        if page_index == 0:
+            self._dataset = build_dashboard_dataset(self._db, self._playlist_id)
+            self._sync_tab_checks()
+            self._render_playlist_badges()
+            self._render_hero_and_kpis()
+            self._render_chart()
+            self._calendar.set_activities(
+                self._dataset.day_activities,
+                selected_day=self._selected_day,
+                jump_to_latest=jump_calendar,
+            )
+            self._render_matches_table()
+        elif page_index == 1:
             self._players_page.refresh_data()
         elif page_index == 3:
             self._stats_page.refresh_data()
         elif page_index == 4:
             self._club_page.refresh_data()
+        if page_index in self._dirty_pages:
+            self._dirty_pages[page_index] = False
 
     def set_lobby_hold_binding(self, binding: str) -> None:
         self._lobby_hold_binding = binding.strip()
@@ -2526,6 +3121,40 @@ class DashboardWindow(QMainWindow):
     def _on_lobby_hold_binding_changed(self, binding: str) -> None:
         self._lobby_hold_binding = binding.strip()
         self.lobby_hold_binding_changed.emit(self._lobby_hold_binding)
+
+    def set_scoreboard_ocr_enabled(self, enabled: bool) -> None:
+        self._scoreboard_ocr_enabled = bool(enabled)
+        self._settings_page.set_scoreboard_ocr_enabled(self._scoreboard_ocr_enabled, emit=False)
+
+    def _on_scoreboard_ocr_changed(self, enabled: bool) -> None:
+        self._scoreboard_ocr_enabled = bool(enabled)
+        self.scoreboard_ocr_changed.emit(self._scoreboard_ocr_enabled)
+
+    def sync_settings_state(
+        self,
+        *,
+        expanded: bool,
+        locked: bool,
+        auto_hide: bool,
+        autostart_enabled: bool,
+        scoreboard_ocr_enabled: bool,
+        debug_mode: bool,
+        auto_detect_playlist: bool,
+        active_playlist_id: int,
+        can_restore_previous: bool,
+    ) -> None:
+        self._scoreboard_ocr_enabled = bool(scoreboard_ocr_enabled)
+        self._settings_page.sync_state(
+            expanded=expanded,
+            locked=locked,
+            auto_hide=auto_hide,
+            autostart_enabled=autostart_enabled,
+            scoreboard_ocr_enabled=scoreboard_ocr_enabled,
+            debug_mode=debug_mode,
+            auto_detect_playlist=auto_detect_playlist,
+            active_playlist_id=active_playlist_id,
+            can_restore_previous=can_restore_previous,
+        )
 
     def set_club_config(self, club_config: ClubConfig) -> None:
         self._club_config = club_config
@@ -2559,21 +3188,10 @@ class DashboardWindow(QMainWindow):
         self._render_chart()
 
     def refresh_data(self, *, jump_calendar: bool = False) -> None:
-        """Reload all analytics from SQLite and repaint widgets."""
-        self._dataset = build_dashboard_dataset(self._db, self._playlist_id)
-        self._sync_tab_checks()
-        self._render_playlist_badges()
-        self._render_hero_and_kpis()
-        self._render_chart()
-        self._calendar.set_activities(
-            self._dataset.day_activities,
-            selected_day=self._selected_day,
-            jump_to_latest=jump_calendar,
-        )
-        self._render_matches_table()
-        self._players_page.refresh_data()
-        self._stats_page.refresh_data()
-        self._club_page.refresh_data()
+        """Mark all tabs dirty and reload only the currently visible page immediately."""
+        for pid in self._dirty_pages:
+            self._dirty_pages[pid] = True
+        self._refresh_page_if_needed(self._active_page, jump_calendar=jump_calendar)
 
     def _sync_tab_checks(self) -> None:
         for pid, btn in self._playlist_buttons.items():
@@ -2725,16 +3343,22 @@ class DashboardWindow(QMainWindow):
             self._matches_title_lbl.setText(f"Historial de partidos ({len(rows)})")
             self._clear_day_btn.setVisible(False)
 
-        self._table.setRowCount(len(rows))
-        has_rows = len(rows) > 0
-        self._table.setVisible(has_rows)
-        self._empty_matches_lbl.setVisible(not has_rows)
+        self._table.setUpdatesEnabled(False)
+        try:
+            self._table.setRowCount(len(rows))
+            has_rows = len(rows) > 0
+            self._table.setVisible(has_rows)
+            self._empty_matches_lbl.setVisible(not has_rows)
 
-        mono = QFont("Cascadia Mono", 8.8)
-        mono_bold = QFont("Cascadia Mono", 8.8, QFont.Weight.Bold)
+            mono = QFont("Cascadia Mono", 8.8)
+            mono_bold = QFont("Cascadia Mono", 8.8, QFont.Weight.Bold)
 
-        for r_idx, match in enumerate(rows):
-            self._populate_match_row(r_idx, match, ds.playlist_id, mono, mono_bold)
+            for r_idx, match in enumerate(rows):
+                self._populate_match_row(r_idx, match, ds.playlist_id, mono, mono_bold)
+            if has_rows:
+                resize_table_columns_once(self._table, stretch_cols=(5,))
+        finally:
+            self._table.setUpdatesEnabled(True)
 
     def _populate_match_row(
         self,

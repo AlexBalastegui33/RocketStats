@@ -1303,19 +1303,41 @@ class TrackerController(QObject):
                 initial_playlist_id=initial_pid,
                 player_name=self._config.local_player_name,
                 lobby_hold_binding=self._config.lobby_hold_binding,
+                scoreboard_ocr_enabled=self._config.scoreboard_ocr_enabled,
                 club_config=ClubConfig.from_app_config(self._config),
             )
             self._dashboard.lobby_hold_binding_changed.connect(
                 self._on_lobby_hold_binding_changed
             )
+            self._dashboard.scoreboard_ocr_changed.connect(
+                self.set_scoreboard_ocr_enabled
+            )
             self._dashboard.club_config_changed.connect(
                 self._on_club_config_changed
             )
+            self._dashboard.toggle_expand_requested.connect(self.toggle_expanded)
+            self._dashboard.toggle_lock_requested.connect(self.toggle_locked)
+            self._dashboard.auto_hide_changed.connect(self.set_auto_hide)
+            self._dashboard.autostart_changed.connect(self.set_start_with_windows)
+            self._dashboard.debug_mode_changed.connect(self.set_debug_mode)
+            self._dashboard.playlist_auto_requested.connect(self._on_auto_playlist_selected)
+            self._dashboard.playlist_selected_requested.connect(
+                self._on_manual_playlist_selected
+            )
+            self._dashboard.restore_session_requested.connect(self.restore_previous_session)
+            self._dashboard.new_session_requested.connect(self.start_new_session)
+            self._dashboard.configure_bridge_requested.connect(self._on_configure_bridge_gui)
+            self._dashboard.setup_stats_api_requested.connect(self._on_setup_stats_api_gui)
+            self._dashboard.check_updates_requested.connect(self._on_check_updates_gui)
+            self._dashboard.open_data_folder_requested.connect(self._on_open_data_folder)
+            self._dashboard.open_logs_requested.connect(self._on_open_logs)
         else:
             self._dashboard.set_player_name(self._config.local_player_name)
             self._dashboard.set_lobby_hold_binding(self._config.lobby_hold_binding)
+            self._dashboard.set_scoreboard_ocr_enabled(self._config.scoreboard_ocr_enabled)
             self._dashboard.set_club_config(ClubConfig.from_app_config(self._config))
             self._dashboard.refresh_data()
+        self._sync_tray(self._session.get_snapshot())
         self._dashboard.showNormal()
         self._dashboard.raise_()
         self._dashboard.activateWindow()
@@ -1332,6 +1354,18 @@ class TrackerController(QObject):
             active_playlist_id=snapshot.active_playlist_id,
             can_restore_previous=snapshot.can_restore_previous,
         )
+        if self._dashboard is not None:
+            self._dashboard.sync_settings_state(
+                expanded=self._overlay.is_expanded,
+                locked=self._overlay.is_locked,
+                auto_hide=self._config.auto_hide_in_match,
+                autostart_enabled=self._config.start_with_windows,
+                scoreboard_ocr_enabled=self._config.scoreboard_ocr_enabled,
+                debug_mode=self._config.debug_mode,
+                auto_detect_playlist=self._config.auto_detect_playlist,
+                active_playlist_id=snapshot.active_playlist_id,
+                can_restore_previous=snapshot.can_restore_previous,
+            )
 
     def _persist_config(self) -> None:
         save_config(self._config, self._config_path)
@@ -1378,9 +1412,12 @@ class TrackerController(QObject):
         self._zorder_controller.sync_now()
 
     def set_scoreboard_ocr_enabled(self, enabled: bool) -> None:
-        self._config.scoreboard_ocr_enabled = enabled
-        if not enabled:
+        self._config.scoreboard_ocr_enabled = bool(enabled)
+        self._config.ocr_default_off_migrated = True
+        if not self._config.scoreboard_ocr_enabled:
             self._cancel_ocr_timers()
+        if self._dashboard is not None:
+            self._dashboard.set_scoreboard_ocr_enabled(self._config.scoreboard_ocr_enabled)
         self._persist_config()
         self._sync_tray(self._session.get_snapshot())
         self._zorder_controller.sync_now()

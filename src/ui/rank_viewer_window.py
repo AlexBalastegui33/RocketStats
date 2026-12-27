@@ -50,7 +50,12 @@ from src.rank_thresholds import (
     compute_rank_progress,
     resolve_rank_icon_path,
 )
-from src.ui.overlay_controls import OverlayEyeButton
+from src.ui.overlay_controls import (
+    OverlayEyeButton,
+    compute_overlay_f9_placement,
+    f9_drawer_stylesheet,
+    sync_f9_drawer_dock,
+)
 from src.ui.overlay_window import (
     COLOR_ACCENT,
     COLOR_TEXT_MUTED,
@@ -203,33 +208,23 @@ class _RankViewerCanvas(QWidget):
         top_edge = 0.0
         bot_edge = float(self.height())
 
-        sidebar_w = 54.0 * s
-        track_w = 7.0 * s
-        sx = right_edge - sidebar_w  # Left edge of the vertical rank sidebar
-        track_x = sx - track_w  # Dedicated progress bar column right beside the sidebar
+        # Snap vertical divider & bar edges to exact integer pixels so adjacent polygons
+        # (top/bottom caps, progress bar track/fill, and dark right sidebar) NEVER produce a
+        # 1px fractional-pixel antialiasing seam at any UI scale (e.g. 1.07x).
+        sidebar_w = float(max(36, round(54.0 * s)))
+        track_w = float(max(5, round(7.0 * s)))
+        sx = right_edge - sidebar_w  # Exact integer left edge of vertical rank sidebar
+        track_x = sx - track_w  # Exact integer left edge of vertical progress bar
 
-        box_h = 38.0 * s
-        slant = 20.0 * s
-        notch = 22.0 * s
+        box_h = float(round(38.0 * s))
+        slant = float(round(20.0 * s))
+        notch = float(round(22.0 * s))
 
         # 1. Vertical right sidebar (flush from top_edge to bot_edge!)
         painter.fillRect(QRectF(sx, top_edge, sidebar_w, bot_edge - top_edge), RV_SIDEBAR_BG)
 
-        # 2. Dedicated vertical progress bar track strictly BETWEEN top cap and bottom cap
-        #    (never extends underneath the top or bottom rank cards, and no tick marks).
-        top_cap_bot = top_edge + box_h + notch
-        bot_cap_top = bot_edge - box_h - notch
-        track_top = top_cap_bot
-        track_bot = bot_cap_top
-        track_h = max(0.0, track_bot - track_top)
-
-        if track_h > 2.0:
-            track_rect = QRectF(track_x, track_top, track_w, track_h)
-            painter.fillRect(track_rect, RV_TRACK_BG)
-            painter.setPen(QPen(RV_TRACK_BORDER, max(0.8, 1.0 * s)))
-            painter.drawRect(track_rect)
-
-        # 3. TOP CAP — flush with top_edge (no black stub sticking above!)
+        # Build TOP & BOTTOM cap polygons first so the vertical progress bar can sit
+        # 100% flush against both 45° diagonal bevels with ZERO gap and ZERO bleed behind them.
         top_y0 = top_edge
         top_y1 = top_y0 + box_h
         box_left = left_edge + 6.0 * s
@@ -242,15 +237,7 @@ class _RankViewerCanvas(QWidget):
                 QPointF(box_left + slant, top_y1),
             ]
         )
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(RV_BOX_DARK)
-        painter.drawPolygon(top_poly)
 
-        # Crisp continuous top border across both top box and sidebar
-        painter.setPen(QPen(QColor(255, 255, 255, 36), max(1.0, 1.0 * s)))
-        painter.drawLine(QPointF(box_left, top_y0 + 0.5), QPointF(right_edge, top_y0 + 0.5))
-
-        # 4. BOTTOM CAP — flush with bot_edge (no black stub sticking below!)
         bot_y1 = bot_edge
         bot_y0 = bot_y1 - box_h
         bot_poly = QPolygonF(
@@ -262,6 +249,52 @@ class _RankViewerCanvas(QWidget):
                 QPointF(box_left, bot_y0),
             ]
         )
+
+        top_path = QPainterPath()
+        top_path.addPolygon(top_poly)
+        top_path.closeSubpath()
+
+        bot_path = QPainterPath()
+        bot_path.addPolygon(bot_poly)
+        bot_path.closeSubpath()
+
+        top_cap_bot = top_y1 + notch
+        bot_cap_top = bot_y0 - notch
+
+        # Visible progress bar clip region: spans strictly x <= sx (never crossing into the dark
+        # right sidebar!) and vertically from top_y1 to bot_y0, subtracting both cap polygons so
+        # there is ZERO gap, ZERO bleed behind caps, and ZERO 1px cyan glow stripe on the sidebar.
+        bar_top = top_y1
+        bar_bot = bot_y0
+        bar_h = max(0.0, bar_bot - bar_top)
+        bar_clip_path = QPainterPath()
+        if bar_h > 2.0:
+            bar_clip_path.addRect(QRectF(left_edge, bar_top, max(0.0, sx - left_edge), bar_h))
+            bar_clip_path = bar_clip_path.subtracted(top_path).subtracted(bot_path)
+
+        # 2. Dedicated vertical progress bar track flush against both bevels
+        if bar_h > 2.0:
+            painter.save()
+            painter.setClipPath(bar_clip_path)
+            track_rect = QRectF(track_x, bar_top, track_w, bar_h)
+            painter.fillRect(track_rect, RV_TRACK_BG)
+            painter.setPen(QPen(RV_TRACK_BORDER, max(0.8, 1.0 * s)))
+            painter.drawLine(
+                QPointF(track_x + 0.5, bar_top),
+                QPointF(track_x + 0.5, bar_bot),
+            )
+            painter.restore()
+
+        # 3. TOP CAP — flush with top_edge (no black stub sticking above!)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(RV_BOX_DARK)
+        painter.drawPolygon(top_poly)
+
+        # Crisp continuous top border across both top box and sidebar
+        painter.setPen(QPen(QColor(255, 255, 255, 36), max(1.0, 1.0 * s)))
+        painter.drawLine(QPointF(box_left, top_y0 + 0.5), QPointF(right_edge, top_y0 + 0.5))
+
+        # 4. BOTTOM CAP — flush with bot_edge (no black stub sticking below!)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(RV_BOX_DARK)
         painter.drawPolygon(bot_poly)
@@ -283,16 +316,20 @@ class _RankViewerCanvas(QWidget):
         else:
             cy = max_cy - ratio * (max_cy - min_cy)
 
-        # 5. Vibrant glowing progress fill strictly inside [track_top, track_bot]
-        #    (clipped below top cap and above bottom cap so nothing bleeds under either cap).
-        if track_h > 2.0:
-            fill_top = max(track_top, min(track_bot, cy))
-            fill_h = max(0.0, track_bot - fill_top)
+        # 5. Vibrant glowing progress fill flush against bottom bevel (never bleeds behind caps)
+        if bar_h > 2.0:
+            fill_top = max(bar_top, min(bar_bot, cy))
+            fill_h = max(0.0, bar_bot - fill_top)
             if fill_h > 1.0:
                 painter.save()
-                painter.setClipRect(QRectF(left_edge, track_top, right_edge - left_edge, track_h))
-                fill_rect = QRectF(track_x + 0.8, fill_top, max(1.0, track_w - 1.6), fill_h)
-                fill_grad = QLinearGradient(0.0, track_bot, 0.0, fill_top)
+                painter.setClipPath(bar_clip_path)
+                fill_rect = QRectF(
+                    track_x + 1.0,
+                    fill_top,
+                    max(1.0, sx - (track_x + 1.0)),
+                    fill_h,
+                )
+                fill_grad = QLinearGradient(0.0, bar_bot, 0.0, fill_top)
                 fill_grad.setColorAt(0.0, RV_FILL_BOT)
                 fill_grad.setColorAt(1.0, RV_FILL_TOP)
                 painter.fillRect(
@@ -533,10 +570,11 @@ class RankViewerWindow(QWidget):
         self._on_shown_callback: Callable[[], None] | None = None
         self._is_searching = False
         self._is_post_match = False
-        self._drag_offset: QPoint | None = None
+        self._unlock_dock: str = "bottom"
+        self._drag_card_offset: QPoint | None = None
         self._resize_edge: str | None = None
         self._resize_start_global = QPoint()
-        self._resize_start_pos = QPoint()
+        self._resize_start_card_pos = QPoint()
         self._resize_start_w = 1
         self._resize_start_h = 1
         self._resize_start_scale = 1.0
@@ -705,6 +743,10 @@ class RankViewerWindow(QWidget):
     def is_post_match(self) -> bool:
         return self._is_post_match
 
+    @property
+    def unlock_dock(self) -> str:
+        return self._unlock_dock
+
     def set_user_visible(self, visible: bool, *, emit: bool = False) -> None:
         new_state = bool(visible)
         if self._user_visible == new_state:
@@ -788,7 +830,7 @@ class RankViewerWindow(QWidget):
             return
         self._locked = locked
         self._resize_edge = None
-        self._drag_offset = None
+        self._drag_card_offset = None
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, locked)
         self._refresh_visual_mode()
         self._apply_visibility()
@@ -863,81 +905,22 @@ class RankViewerWindow(QWidget):
             cb.setFont(cb_font)
 
         self._unlock_frame.setFixedWidth(self._canvas.width())
-        border_css = (
-            "rgba(56, 189, 248, 170)"
-            if self._user_visible
-            else "rgba(244, 63, 94, 185)"
-        )
         self._unlock_frame.setStyleSheet(
-            f"""
-            QFrame#rvUnlockFrame {{
-                background-color: rgba(13, 17, 23, 228);
-                border: 1px solid {border_css};
-                border-radius: {self._px(8, minimum=5)}px;
-            }}
-            QLabel#unlockBadge {{
-                color: #0B1220;
-                background-color: {COLOR_ACCENT};
-                border-radius: {badge_radius}px;
-                padding: 1px {self._px(5, minimum=3)}px;
-            }}
-            QPushButton#scaleBtn {{
-                color: {COLOR_TEXT_PRIMARY};
-                background-color: rgba(56, 189, 248, 35);
-                border: 1px solid rgba(56, 189, 248, 130);
-                border-radius: {badge_radius}px;
-                padding: 0px;
-            }}
-            QPushButton#scaleBtn:hover {{
-                background-color: rgba(56, 189, 248, 75);
-            }}
-            QPushButton#scaleBtn:disabled {{
-                color: {COLOR_TEXT_MUTED};
-                background-color: rgba(255, 255, 255, 10);
-                border-color: rgba(255, 255, 255, 20);
-            }}
-            QPushButton#scaleValueBtn {{
-                color: {COLOR_ACCENT};
-                background-color: rgba(15, 23, 42, 180);
-                border: 1px solid rgba(56, 189, 248, 110);
-                border-radius: {badge_radius}px;
-                padding: 0px {self._px(4, minimum=3)}px;
-            }}
-            QPushButton#eyeToggleBtn {{
-                background-color: rgba(56, 189, 248, 30);
-                border: 1px solid rgba(56, 189, 248, 130);
-                border-radius: {badge_radius}px;
-                padding: 0px;
-            }}
-            QPushButton#eyeToggleBtn:hover {{
-                background-color: rgba(56, 189, 248, 70);
-            }}
-            QPushButton#eyeToggleBtn[overlayHidden="true"] {{
-                background-color: rgba(244, 63, 94, 42);
-                border: 1px solid rgba(244, 63, 94, 175);
-            }}
-            QPushButton#eyeToggleBtn[overlayHidden="true"]:hover {{
-                background-color: rgba(244, 63, 94, 82);
-            }}
-            QCheckBox#rvRuleCheck {{
-                color: {COLOR_TEXT_PRIMARY};
-                spacing: {self._px(3, minimum=2)}px;
-            }}
-            QCheckBox#rvRuleCheck::indicator {{
-                width: {self._px(11, minimum=9)}px;
-                height: {self._px(11, minimum=9)}px;
-                border-radius: 3px;
-                border: 1px solid rgba(148, 163, 184, 150);
-                background-color: rgba(15, 23, 42, 200);
-            }}
-            QCheckBox#rvRuleCheck::indicator:checked {{
-                border-color: {COLOR_ACCENT};
-                background-color: {COLOR_ACCENT};
-            }}
-            """
+            f9_drawer_stylesheet(
+                "rvUnlockFrame",
+                user_visible=self._user_visible,
+                drawer_radius=self._px(8, minimum=5),
+                badge_radius=badge_radius,
+                badge_pad_x=self._px(5, minimum=3),
+                scale_val_pad_x=self._px(4, minimum=3),
+                checkbox_object_name="rvRuleCheck",
+                checkbox_size=self._px(11, minimum=9),
+                checkbox_spacing=self._px(3, minimum=2),
+            )
         )
 
         self._unlock_frame.setVisible(not self._locked)
+        self._root_layout.setSpacing(0 if self._locked else self._px(4, minimum=3))
         if not self._fading_out and self._fade_anim.state() != QPropertyAnimation.State.Running:
             self.setWindowOpacity(
                 self.HIDDEN_EDIT_OPACITY if (not self._locked and not self._user_visible) else 1.0
@@ -947,7 +930,7 @@ class RankViewerWindow(QWidget):
         self._root_layout.activate()
         self.adjustSize()
         if clamp_screen:
-            self._ensure_within_screen_bounds()
+            self._sync_window_geometry()
 
     def _should_show_when_locked(self) -> bool:
         if not self._game_active or self._game_minimized or not self._user_visible:
@@ -1044,38 +1027,67 @@ class RankViewerWindow(QWidget):
         if not was_visible and self._on_shown_callback is not None:
             self._on_shown_callback()
 
-    def _ensure_within_screen_bounds(self) -> None:
+    def _current_canvas_global_top_left(self) -> QPoint:
+        return self.frameGeometry().topLeft() + self._canvas.pos()
+
+    def _sync_window_geometry(
+        self, *, update_preferred: bool = False, snap_px: int = 0
+    ) -> None:
+        """Clamp `_canvas` flush to all screen edges and auto-flip F9 drawer bottom/top."""
+        card_w = self._canvas.width()
+        card_h = self._canvas.height()
+        menu_h = self._unlock_frame.sizeHint().height() if not self._locked else 0
+        gap = self._root_layout.spacing() if not self._locked else 0
+
         screen = self.screen()
         if screen is None:
+            self._unlock_dock = sync_f9_drawer_dock(
+                self._root_layout, self._canvas, self._unlock_frame, self._unlock_dock, "bottom"
+            )
+            self.adjustSize()
+            if self.pos() != self._preferred_pos:
+                self.move(self._preferred_pos)
             return
-        # Use full monitor geometry and (left + width - w) because Qt's QRect.right()
-        # is inclusive (left + width - 1), which previously left a 1px gap on the right edge!
-        geo = screen.geometry()
-        w = max(self._canvas.width(), self.width(), self.sizeHint().width())
-        h = max(self.height(), self.sizeHint().height())
-        max_x = max(geo.left(), geo.left() + geo.width() - w)
-        max_y = max(geo.top(), geo.top() + geo.height() - h)
-        clamped_x = max(geo.left(), min(self._preferred_pos.x(), max_x))
-        clamped_y = max(geo.top(), min(self._preferred_pos.y(), max_y))
-        if self.x() != clamped_x or self.y() != clamped_y:
-            self.move(clamped_x, clamped_y)
+
+        clamped_x, clamped_y, dock, win_x, win_y = compute_overlay_f9_placement(
+            card_x=self._preferred_pos.x(),
+            card_y=self._preferred_pos.y(),
+            card_w=card_w,
+            card_h=card_h,
+            menu_h=menu_h,
+            gap=gap,
+            screen_geo=screen.geometry(),
+            locked=self._locked,
+            snap_px=snap_px,
+        )
+        if update_preferred:
+            self._preferred_pos = QPoint(clamped_x, clamped_y)
+        self._unlock_dock = sync_f9_drawer_dock(
+            self._root_layout, self._canvas, self._unlock_frame, self._unlock_dock, dock
+        )
+        self.adjustSize()
+        if self.x() != win_x or self.y() != win_y:
+            self.move(win_x, win_y)
+
+    def _ensure_within_screen_bounds(self) -> None:
+        self._sync_window_geometry(update_preferred=False)
 
     def _snap_to_screen_edges(self, pos: QPoint, *, snap_px: int = 8) -> QPoint:
         screen = self.screen()
         if screen is None:
             return pos
-        geo = screen.geometry()
-        w = max(self._canvas.width(), self.width())
-        h = max(self.height(), self.sizeHint().height())
-        max_x = max(geo.left(), geo.left() + geo.width() - w)
-        max_y = max(geo.top(), geo.top() + geo.height() - h)
-        x = max(geo.left(), min(pos.x(), max_x))
-        y = max(geo.top(), min(pos.y(), max_y))
-        if abs(x - max_x) <= snap_px:
-            x = max_x
-        elif abs(x - geo.left()) <= snap_px:
-            x = geo.left()
-        return QPoint(x, y)
+        clamped_x, clamped_y, _dock, _wx, _wy = compute_overlay_f9_placement(
+            card_x=pos.x(),
+            card_y=pos.y(),
+            card_w=self._canvas.width(),
+            card_h=self._canvas.height(),
+            menu_h=0,
+            gap=0,
+            screen_geo=screen.geometry(),
+            locked=True,
+            snap_px=snap_px,
+        )
+        return QPoint(clamped_x, clamped_y)
 
     @staticmethod
     def _cursor_for_edge(edge: str | None) -> Qt.CursorShape:
@@ -1117,7 +1129,7 @@ class RankViewerWindow(QWidget):
                 if edge is not None:
                     self._resize_edge = edge
                     self._resize_start_global = event.globalPosition().toPoint()
-                    self._resize_start_pos = self.pos()
+                    self._resize_start_card_pos = self._current_canvas_global_top_left()
                     self._resize_start_w = self._canvas.width()
                     self._resize_start_h = self._canvas.height()
                     self._resize_start_scale = self._scale
@@ -1125,7 +1137,9 @@ class RankViewerWindow(QWidget):
                     self.setCursor(self._cursor_for_edge(edge))
                     event.accept()
                     return
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_card_offset = (
+                event.globalPosition().toPoint() - self._current_canvas_global_top_left()
+            )
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
@@ -1161,20 +1175,25 @@ class RankViewerWindow(QWidget):
             self.set_dimensions(new_scale, new_hscale, emit=False, clamp_screen=False)
 
             # Anchor opposite edge when dragging left ('w') or top ('n') handles, just like Word.
-            new_x = self._resize_start_pos.x()
-            new_y = self._resize_start_pos.y()
+            new_card_x = self._resize_start_card_pos.x()
+            new_card_y = self._resize_start_card_pos.y()
             if "w" in self._resize_edge:
-                new_x = self._resize_start_pos.x() + (self._resize_start_w - self._canvas.width())
+                new_card_x = self._resize_start_card_pos.x() + (
+                    self._resize_start_w - self._canvas.width()
+                )
             if "n" in self._resize_edge:
-                new_y = self._resize_start_pos.y() + (self._resize_start_h - self._canvas.height())
-            if new_x != self.x() or new_y != self.y():
-                self.move(new_x, new_y)
+                new_card_y = self._resize_start_card_pos.y() + (
+                    self._resize_start_h - self._canvas.height()
+                )
+            self._preferred_pos = QPoint(new_card_x, new_card_y)
+            self._sync_window_geometry(update_preferred=False)
 
             event.accept()
             return
 
-        if self._drag_offset is not None:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        if self._drag_card_offset is not None:
+            self._preferred_pos = event.globalPosition().toPoint() - self._drag_card_offset
+            self._sync_window_geometry(update_preferred=True)
             event.accept()
             return
 
@@ -1189,28 +1208,22 @@ class RankViewerWindow(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._resize_edge is not None:
             self._resize_edge = None
-            snapped = self._snap_to_screen_edges(self.pos())
-            if snapped != self.pos():
-                self.move(snapped)
-            self._preferred_pos = snapped
+            self._sync_window_geometry(update_preferred=True, snap_px=8)
             if abs(self._scale - self._resize_start_scale) >= 0.005:
                 self.scale_changed.emit(self._scale)
             if abs(self._height_scale - self._resize_start_hscale) >= 0.005:
                 self.height_scale_changed.emit(self._height_scale)
-            if snapped != self._resize_start_pos:
-                self.position_changed.emit(snapped.x(), snapped.y())
+            if self._preferred_pos != self._resize_start_card_pos:
+                self.position_changed.emit(self._preferred_pos.x(), self._preferred_pos.y())
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             event.accept()
             return
 
-        if self._drag_offset is not None:
-            self._drag_offset = None
+        if self._drag_card_offset is not None:
+            self._drag_card_offset = None
             self.setCursor(Qt.CursorShape.OpenHandCursor)
-            snapped = self._snap_to_screen_edges(self.pos())
-            if snapped != self.pos():
-                self.move(snapped)
-            self._preferred_pos = snapped
-            self.position_changed.emit(snapped.x(), snapped.y())
+            self._sync_window_geometry(update_preferred=True, snap_px=8)
+            self.position_changed.emit(self._preferred_pos.x(), self._preferred_pos.y())
             event.accept()
             return
         super().mouseReleaseEvent(event)

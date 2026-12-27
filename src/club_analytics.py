@@ -638,11 +638,24 @@ def build_club_dataset(
         guid = str(enc["match_guid"])
         by_guid.setdefault(guid, []).append(enc)
 
-    all_club_rows: list[ClubMatchRow] = []
-    for guid, mates in by_guid.items():
-        if not is_club_match_teammates(club, mates):
-            continue
+    club_by_guid: dict[str, list[dict[str, object]]] = {
+        guid: mates
+        for guid, mates in by_guid.items()
+        if is_club_match_teammates(club, mates)
+    }
 
+    telemetry_by_guid: dict[str, MatchTelemetryEvent] = (
+        telemetry_db.get_matches_by_guids(
+            list(club_by_guid.keys()),
+            include_goals=True,
+            include_events=False,
+        )
+        if (telemetry_db is not None and club_by_guid)
+        else {}
+    )
+
+    all_club_rows: list[ClubMatchRow] = []
+    for guid, mates in club_by_guid.items():
         matched_members: list[ClubMember] = []
         seen_keys: set[str] = set()
         for mate in mates:
@@ -673,7 +686,7 @@ def build_club_dataset(
         mmr_delta = first["mmr_delta"] if isinstance(first["mmr_delta"], int) else None
         session_id = first["session_id"] if isinstance(first["session_id"], int) else None
 
-        tm = telemetry_db.get_match_detail(guid) if telemetry_db is not None else None
+        tm = telemetry_by_guid.get(guid)
         arena = ""
         went_ot = False
         ot_secs = 0

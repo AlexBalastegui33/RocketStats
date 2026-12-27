@@ -353,6 +353,128 @@ class MatchTelemetryDatabase:
                 return None
             return self._row_to_telemetry(row, include_children=True)
 
+    def get_matches_by_guids(
+        self,
+        match_guids: list[str] | tuple[str, ...] | set[str],
+        *,
+        include_goals: bool = True,
+        include_events: bool = False,
+    ) -> dict[str, MatchTelemetryEvent]:
+        """Batch-fetch telemetry for multiple match_guids without N+1 SQL queries."""
+        clean_guids = sorted({g.strip() for g in match_guids if g and g.strip()})
+        if not clean_guids:
+            return {}
+
+        result: dict[str, MatchTelemetryEvent] = {}
+        chunk_size = 400
+        with self._lock:
+            for idx in range(0, len(clean_guids), chunk_size):
+                chunk = clean_guids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                detail_rows = self._conn.execute(
+                    f"SELECT * FROM match_details WHERE match_guid IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                if not detail_rows:
+                    continue
+
+                goals_by_guid: dict[str, list[MatchGoalTelemetry]] = {}
+                if include_goals:
+                    g_rows = self._conn.execute(
+                        f"""
+                        SELECT match_guid, goal_index, clock_seconds, is_overtime, is_for_us,
+                               scored_by_local, assisted_by_local, goal_speed,
+                               score_for_after, score_against_after
+                        FROM match_goals
+                        WHERE match_guid IN ({placeholders})
+                        ORDER BY match_guid ASC, goal_index ASC, id ASC
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for r in g_rows:
+                        goals_by_guid.setdefault(str(r["match_guid"]), []).append(
+                            MatchGoalTelemetry(
+                                goal_index=int(r["goal_index"]),
+                                clock_seconds=(
+                                    float(r["clock_seconds"])
+                                    if r["clock_seconds"] is not None
+                                    else None
+                                ),
+                                is_overtime=bool(r["is_overtime"]),
+                                is_for_us=bool(r["is_for_us"]),
+                                scored_by_local=bool(r["scored_by_local"]),
+                                assisted_by_local=bool(r["assisted_by_local"]),
+                                goal_speed=(
+                                    float(r["goal_speed"])
+                                    if r["goal_speed"] is not None
+                                    else None
+                                ),
+                                score_for_after=int(r["score_for_after"]),
+                                score_against_after=int(r["score_against_after"]),
+                            )
+                        )
+
+                events_by_guid: dict[str, list[MatchEventTelemetry]] = {}
+                if include_events:
+                    e_rows = self._conn.execute(
+                        f"""
+                        SELECT match_guid, event_type, clock_seconds, is_overtime, payload_json
+                        FROM match_events
+                        WHERE match_guid IN ({placeholders})
+                        ORDER BY match_guid ASC, id ASC
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for r in e_rows:
+                        events_by_guid.setdefault(str(r["match_guid"]), []).append(
+                            MatchEventTelemetry(
+                                event_type=str(r["event_type"]),
+                                clock_seconds=(
+                                    float(r["clock_seconds"])
+                                    if r["clock_seconds"] is not None
+                                    else None
+                                ),
+                                is_overtime=bool(r["is_overtime"]),
+                                payload_json=str(r["payload_json"] or "{}"),
+                            )
+                        )
+
+                for row in detail_rows:
+                    guid = str(row["match_guid"])
+                    base = self._row_to_telemetry(row, include_children=False)
+                    if include_goals or include_events:
+                        result[guid] = MatchTelemetryEvent(
+                            match_guid=base.match_guid,
+                            playlist_id=base.playlist_id,
+                            arena=base.arena,
+                            result=base.result,
+                            score_for=base.score_for,
+                            score_against=base.score_against,
+                            went_overtime=base.went_overtime,
+                            overtime_seconds=base.overtime_seconds,
+                            duration_seconds=base.duration_seconds,
+                            ended_early=base.ended_early,
+                            is_mvp=base.is_mvp,
+                            local_player_id=base.local_player_id,
+                            local_nickname=base.local_nickname,
+                            local_team_num=base.local_team_num,
+                            score=base.score,
+                            goals=base.goals,
+                            assists=base.assists,
+                            saves=base.saves,
+                            shots=base.shots,
+                            demos=base.demos,
+                            touches=base.touches,
+                            car_touches=base.car_touches,
+                            loadout_json=base.loadout_json,
+                            goals_timeline=tuple(goals_by_guid.get(guid, ())),
+                            events=tuple(events_by_guid.get(guid, ())),
+                            played_at=base.played_at,
+                        )
+                    else:
+                        result[guid] = base
+        return result
+
     def list_recent_matches(
         self,
         *,

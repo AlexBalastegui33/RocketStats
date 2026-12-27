@@ -377,6 +377,34 @@ def test_f9_eye_button_toggles_hidden_state_without_widening(qapp: QApplication)
     overlay.close()
 
 
+def test_session_overlay_external_f9_drawer_preserves_card_size_and_auto_flips(
+    qapp: QApplication,
+) -> None:
+    from src.ui.overlay_controls import F9_DRAWER_BG
+
+    del qapp
+    overlay = OverlayWindow(x=10, y=99999, ui_scale=1.0, locked=True, expanded=False)
+    overlay.update_snapshot(_sample_snapshot())
+    try:
+        # _unlock_bar is a darker external sibling of _card (never inflates _card's true size!)
+        assert overlay._unlock_bar.parent() is overlay
+        assert overlay._card_layout.indexOf(overlay._unlock_bar) == -1
+        locked_card_size = overlay._card.sizeHint()
+
+        overlay.set_locked(False)
+        assert overlay._card.sizeHint() == locked_card_size
+        assert F9_DRAWER_BG in overlay.styleSheet()
+
+        screen = overlay.screen()
+        if screen is not None:
+            geo = screen.geometry()
+            # Near bottom edge -> F9 drawer flips to top while _card stays 0px flush at bottom!
+            assert overlay.unlock_dock == "top"
+            assert overlay.y() + overlay._card.y() + locked_card_size.height() <= geo.top() + geo.height() + 1
+    finally:
+        overlay.close()
+
+
 def test_f8_sync_mmr_button_and_sparkline_division_headroom(qapp: QApplication) -> None:
     del qapp
     from src.rank_thresholds import compute_rank_progress
