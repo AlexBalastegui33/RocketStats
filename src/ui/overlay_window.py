@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 import sys
 from collections.abc import Callable
 
@@ -16,6 +17,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPaintEvent,
     QPen,
+    QPixmap,
     QResizeEvent,
     QShowEvent,
     QWheelEvent,
@@ -39,7 +41,14 @@ from src.models import (
     SessionSnapshot,
     format_mmr_delta,
 )
-from src.rank_thresholds import DIV_ROMAN, compute_rank_progress, rank_tint_rgb, tier_name
+from src.rank_thresholds import (
+    DIV_ROMAN,
+    RankProgress,
+    compute_rank_progress,
+    rank_tint_rgb,
+    resolve_rank_icon_path,
+    tier_name,
+)
 from src.ui.overlay_controls import (
     OverlayEyeButton,
     compute_overlay_f9_placement,
@@ -108,6 +117,223 @@ def _apply_win32_click_through(hwnd: int, click_through: bool) -> None:
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     )
+
+
+@lru_cache(maxsize=32)
+def _load_overlay_rank_pixmap(tier: int) -> QPixmap:
+    path = resolve_rank_icon_path(tier)
+    if path.is_file():
+        pm = QPixmap(str(path))
+        if not pm.isNull():
+            return pm
+    return QPixmap()
+
+
+class _DivisionBarWidget(QWidget):
+    """Crisp pill-shaped horizontal division progress bar (desktop hero card aesthetic)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._ratio: float = 0.0
+        self._bar_h: int = 5
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(8)
+
+    def set_ratio(self, ratio: float) -> None:
+        clamped = max(0.0, min(1.0, float(ratio)))
+        if abs(clamped - self._ratio) >= 0.002:
+            self._ratio = clamped
+            self.update()
+
+    def set_scale(self, scale: float) -> None:
+        self._bar_h = max(4, round(5.0 * scale))
+        self.setFixedHeight(self._bar_h + 4)
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        bh = float(self._bar_h)
+        y = (float(self.height()) - bh) * 0.5
+        r = bh * 0.5
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 22))
+        p.drawRoundedRect(QRectF(0.0, y, w, bh), r, r)
+
+        fill_w = w * self._ratio
+        if fill_w >= 2.0:
+            fill_w = max(bh, min(w, fill_w))
+            grad = QLinearGradient(0.0, y, fill_w, y)
+            grad.setColorAt(0.0, QColor("#38BDF8"))
+            grad.setColorAt(1.0, QColor("#60A5FA"))
+            p.setBrush(grad)
+            p.drawRoundedRect(QRectF(0.0, y, fill_w, bh), r, r)
+
+
+class _DivisionProgressCard(QFrame):
+    """Compact F8 rank & division progress card matching the desktop hero card style."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("divisionProgressCard")
+        self._scale: float = 1.0
+        self._tier: int = 0
+        self._progress: RankProgress | None = None
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(9, 6, 10, 6)
+        row.setSpacing(9)
+        self._row_layout = row
+
+        self._icon_lbl = QLabel(self)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_lbl.setFixedSize(28, 28)
+        row.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(3)
+        self._right_layout = right
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        self._rank_lbl = QLabel("", self)
+        self._rank_lbl.setObjectName("divCardRank")
+        top.addWidget(self._rank_lbl, 1)
+
+        self._mmr_lbl = QLabel("", self)
+        self._mmr_lbl.setObjectName("divCardMmr")
+        top.addWidget(self._mmr_lbl, 0)
+        right.addLayout(top)
+
+        bar_row = QHBoxLayout()
+        bar_row.setContentsMargins(0, 0, 0, 0)
+        bar_row.setSpacing(7)
+        self._bar_row = bar_row
+
+        self._down_lbl = QLabel("", self)
+        self._down_lbl.setObjectName("divCardDelta")
+        bar_row.addWidget(self._down_lbl, 0)
+
+        self._bar = _DivisionBarWidget(self)
+        bar_row.addWidget(self._bar, 1)
+
+        self._up_lbl = QLabel("", self)
+        self._up_lbl.setObjectName("divCardDelta")
+        bar_row.addWidget(self._up_lbl, 0)
+        right.addLayout(bar_row)
+
+        row.addLayout(right, 1)
+
+    @property
+    def rank_text(self) -> str:
+        return self._rank_lbl.text()
+
+    @property
+    def down_text(self) -> str:
+        return self._down_lbl.text()
+
+    @property
+    def up_text(self) -> str:
+        return self._up_lbl.text()
+
+    @property
+    def progress_ratio(self) -> float:
+        return self._bar._ratio
+
+    def set_scale(self, scale: float) -> None:
+        self._scale = clamp_ui_scale(scale)
+        s = self._scale
+        self._row_layout.setContentsMargins(
+            max(6, round(9 * s)),
+            max(4, round(6 * s)),
+            max(6, round(10 * s)),
+            max(4, round(6 * s)),
+        )
+        self._row_layout.setSpacing(max(5, round(9 * s)))
+        self._right_layout.setSpacing(max(2, round(3 * s)))
+        self._bar_row.setSpacing(max(4, round(7 * s)))
+
+        icon_sz = max(20, round(28 * s))
+        self._icon_lbl.setFixedSize(icon_sz, icon_sz)
+        self._render_icon()
+
+        rank_font = QFont("Segoe UI")
+        rank_font.setPointSizeF(max(5.5, 8.2 * s))
+        rank_font.setWeight(QFont.Weight.DemiBold)
+        self._rank_lbl.setFont(rank_font)
+
+        mono_font = QFont("Cascadia Mono")
+        mono_font.setPointSizeF(max(5.5, 7.6 * s))
+        mono_font.setBold(True)
+        self._mmr_lbl.setFont(mono_font)
+
+        delta_font = QFont("Cascadia Mono")
+        delta_font.setPointSizeF(max(5.5, 7.4 * s))
+        self._down_lbl.setFont(delta_font)
+        self._up_lbl.setFont(delta_font)
+
+        self._bar.set_scale(s)
+
+    def _render_icon(self) -> None:
+        if self._tier <= 0:
+            self._icon_lbl.clear()
+            return
+        pm = _load_overlay_rank_pixmap(self._tier)
+        if pm.isNull():
+            self._icon_lbl.clear()
+            return
+        sz = max(18, self._icon_lbl.width())
+        self._icon_lbl.setPixmap(
+            pm.scaled(
+                sz,
+                sz,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+    def set_progress(self, prog: RankProgress | None, *, is_estimated: bool = False) -> None:
+        self._progress = prog
+        if prog is None:
+            self._tier = 0
+            self._icon_lbl.clear()
+            self._rank_lbl.setText("")
+            self._mmr_lbl.setText("")
+            self._down_lbl.setText("")
+            self._up_lbl.setText("")
+            self._bar.set_ratio(0.0)
+            self.setVisible(False)
+            return
+
+        self._tier = prog.current_tier
+        self._render_icon()
+
+        rank_title = (
+            f"{tier_name(prog.current_tier)} · {prog.current_div_label}"
+            if prog.current_div_label
+            else tier_name(prog.current_tier)
+        )
+        self._rank_lbl.setText(rank_title)
+        self._mmr_lbl.setText(f"≈{prog.current_mmr}" if is_estimated else str(prog.current_mmr))
+
+        if prog.current_tier == 1 and prog.current_div == 0:
+            self._down_lbl.setText("—")
+        else:
+            self._down_lbl.setText(f"-{prog.delta_down}")
+
+        if prog.current_tier >= 22:
+            self._up_lbl.setText("SSL")
+            self._bar.set_ratio(1.0)
+        else:
+            self._up_lbl.setText(f"+{prog.delta_up}")
+            self._bar.set_ratio(prog.progress_ratio)
+
+        self.setVisible(True)
 
 
 class MmrSparklineWidget(QWidget):
@@ -646,14 +872,10 @@ class OverlayWindow(QWidget):
 
         self._exp_layout.addLayout(self._meta_row)
 
-        # Compact F8 division progress readout (next promotion & demotion deltas)
-        self._division_label = QLabel(self._expanded_panel)
-        self._division_label.setObjectName("divisionProgressLbl")
-        self._division_label.setTextFormat(Qt.TextFormat.RichText)
-        self._division_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._division_label.setWordWrap(True)
-        self._division_label.setVisible(False)
-        self._exp_layout.addWidget(self._division_label)
+        # Compact desktop-style rank & division progress card (icon + rank + horizontal bar)
+        self._division_card = _DivisionProgressCard(self._expanded_panel)
+        self._division_card.setVisible(False)
+        self._exp_layout.addWidget(self._division_card)
 
         # QPainter Sparkline
         self._sparkline = MmrSparklineWidget(self._expanded_panel)
@@ -1015,7 +1237,7 @@ class OverlayWindow(QWidget):
         self._scale_up_btn.setFont(self._ui_font(8.0, weight=QFont.Weight.Bold))
         self._scale_reset_btn.setFont(self._mono_font(7.5, bold=True))
         self._summary_label.setFont(self._ui_font(8.0))
-        self._division_label.setFont(self._mono_font(7.8, bold=True))
+        self._division_card.set_scale(s)
         self._matches_header.setFont(self._ui_font(7.0, weight=QFont.Weight.Bold))
         self._matches_header.setStyleSheet(
             f"color: {COLOR_TEXT_MUTED}; letter-spacing: {0.8 * s:.2f}px;"
@@ -1104,11 +1326,19 @@ class OverlayWindow(QWidget):
                 border: 1px solid rgba(244, 63, 94, 95);
                 border-radius: {self._px(6, minimum=4)}px;
             }}
-            QLabel#divisionProgressLbl {{
+            QFrame#divisionProgressCard {{
                 background-color: rgba(20, 25, 33, 185);
-                border: 1px solid rgba(255, 255, 255, 20);
-                border-radius: {self._px(6, minimum=4)}px;
-                padding: {self._px(3, minimum=2)}px {self._px(8, minimum=5)}px;
+                border: 1px solid rgba(255, 255, 255, 22);
+                border-radius: {self._px(8, minimum=5)}px;
+            }}
+            QLabel#divCardRank {{
+                color: {COLOR_TEXT_PRIMARY};
+            }}
+            QLabel#divCardMmr {{
+                color: {COLOR_TEXT_SECONDARY};
+            }}
+            QLabel#divCardDelta {{
+                color: {COLOR_TEXT_SECONDARY};
             }}
             {drawer_qss}
             """
@@ -1225,9 +1455,7 @@ class OverlayWindow(QWidget):
         self._pill_label.setText(self._render_compact_html(pl))
         self._sync_footer_visibility()
         self._summary_label.setText(self._render_summary_html(pl, snapshot.total_matches))
-        div_html = self._render_division_progress_html(pl)
-        self._division_label.setText(div_html)
-        self._division_label.setVisible(bool(div_html))
+        self._update_division_card(pl)
         self._sparkline.set_data(
             pl.mmr_history,
             pl.start_mmr,
@@ -1319,51 +1547,20 @@ class OverlayWindow(QWidget):
             f"{extra_line}</span>"
         )
 
-    @staticmethod
-    def _short_rank_label(tier: int, div_label: str) -> str:
-        """Compact rank badge such as `GC I · DIV II`, `C III · DIV IV`, or `SSL`."""
-        full = tier_name(tier)
-        abbrev = (
-            full.replace("Supersonic Legend", "SSL")
-            .replace("Grand Champion", "GC")
-            .replace("Champion", "C")
-            .replace("Diamond", "D")
-            .replace("Platinum", "P")
-            .replace("Gold", "G")
-            .replace("Silver", "S")
-            .replace("Bronze", "B")
-        )
-        if tier >= 22 or not div_label:
-            return abbrev
-        return f"{abbrev} · {div_label}"
-
-    def _render_division_progress_html(self, pl: PlaylistSessionStats) -> str:
-        """Render single-line promotion (+MMR) and demotion (-MMR) distance for F8 view."""
+    def _update_division_card(self, pl: PlaylistSessionStats) -> None:
+        """Update compact F8 division progress card (icon, rank, -down / bar / +up)."""
         is_estimated = pl.pending_matches > 0 and pl.estimated_mmr is not None
         ref_mmr = pl.estimated_mmr if is_estimated else pl.current_mmr
         if ref_mmr is None:
-            return ""
-
+            self._division_card.set_progress(None)
+            return
         prog = compute_rank_progress(
             pl.playlist_id,
             ref_mmr,
             tier=pl.current_tier,
             division=pl.current_division,
         )
-        rank_txt = self._short_rank_label(prog.current_tier, prog.current_div_label)
-        parts: list[str] = [
-            f"<span style='color:{COLOR_TEXT_PRIMARY};'>{rank_txt}</span>"
-        ]
-        if prog.current_tier < 22:
-            parts.append(
-                f"<span style='color:{COLOR_POSITIVE};'>▲&nbsp;Subir:&nbsp;+{prog.delta_up}</span>"
-            )
-        if not (prog.current_tier == 1 and prog.current_div == 0):
-            parts.append(
-                f"<span style='color:{COLOR_NEGATIVE};'>▼&nbsp;Bajar:&nbsp;-{prog.delta_down}</span>"
-            )
-        sep = f"<span style='color:{COLOR_TEXT_MUTED};'>&nbsp;&nbsp;•&nbsp;&nbsp;</span>"
-        return sep.join(parts)
+        self._division_card.set_progress(prog, is_estimated=is_estimated)
 
     def _render_recent_matches_html(self, matches: list[MatchRecord]) -> str:
         if not matches:
