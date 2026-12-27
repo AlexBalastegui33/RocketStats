@@ -1180,3 +1180,81 @@ class TrackerDatabase:
                     )
                 )
             return out
+
+    def get_all_teammate_encounters_for_club(self) -> list[dict[str, object]]:
+        """Return all teammate encounter rows enriched with player nicknames and match metadata.
+
+        Used by Club analytics to identify full-club matches and filter by member lineups.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    e.match_guid,
+                    e.match_id,
+                    e.player_id,
+                    e.nickname_at_match,
+                    e.playlist_id,
+                    e.result,
+                    e.score_for,
+                    e.score_against,
+                    e.played_at,
+                    p.last_nickname,
+                    p.previous_nicknames,
+                    p.platform,
+                    m.session_id AS m_session_id,
+                    m.mmr_delta AS m_mmr_delta,
+                    m.is_mvp AS m_is_mvp,
+                    m.result AS m_result,
+                    m.score_for AS m_score_for,
+                    m.score_against AS m_score_against
+                FROM player_encounters e
+                LEFT JOIN players p ON p.player_id = e.player_id
+                LEFT JOIN matches m ON m.id = COALESCE(
+                    e.match_id,
+                    (SELECT m2.id FROM matches m2 WHERE m2.match_guid = e.match_guid ORDER BY m2.id DESC LIMIT 1)
+                )
+                WHERE e.relation = 'teammate'
+                ORDER BY e.played_at ASC, e.id ASC
+                """
+            ).fetchall()
+            out: list[dict[str, object]] = []
+            for row in rows:
+                prev_raw = row["previous_nicknames"] or "[]"
+                try:
+                    prev_list = json.loads(prev_raw)
+                    prev_nicks = tuple(
+                        str(x).strip() for x in prev_list if isinstance(x, str) and x.strip()
+                    )
+                except json.JSONDecodeError:
+                    prev_nicks = ()
+                out.append(
+                    {
+                        "match_guid": str(row["match_guid"]),
+                        "match_id": int(row["match_id"]) if row["match_id"] is not None else None,
+                        "player_id": str(row["player_id"]),
+                        "nickname_at_match": str(row["nickname_at_match"]),
+                        "last_nickname": str(row["last_nickname"] or row["nickname_at_match"]),
+                        "previous_nicknames": prev_nicks,
+                        "platform": str(row["platform"] or ""),
+                        "playlist_id": int(row["playlist_id"]),
+                        "result": "W" if (row["m_result"] or row["result"]) == "W" else "L",
+                        "score_for": int(
+                            row["m_score_for"] if row["m_score_for"] is not None else row["score_for"]
+                        ),
+                        "score_against": int(
+                            row["m_score_against"]
+                            if row["m_score_against"] is not None
+                            else row["score_against"]
+                        ),
+                        "played_at": _from_iso(row["played_at"]),
+                        "session_id": int(row["m_session_id"])
+                        if row["m_session_id"] is not None
+                        else None,
+                        "mmr_delta": int(row["m_mmr_delta"])
+                        if row["m_mmr_delta"] is not None
+                        else None,
+                        "is_mvp": bool(row["m_is_mvp"]) if row["m_is_mvp"] is not None else False,
+                    }
+                )
+            return out

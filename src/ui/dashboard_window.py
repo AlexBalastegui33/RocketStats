@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.club_analytics import ClubConfig
 from src.dashboard_analytics import (
     DashboardDataset,
     DayActivity,
@@ -83,6 +84,7 @@ from src.system.input_binding import (
 )
 from src.system.update_checker import get_installed_version
 from src.telemetry_database import MatchTelemetryDatabase
+from src.ui.club_page import ClubPageWidget
 from src.ui.stats_page import StatsPageWidget
 from src.ui.tray import create_tray_icon
 
@@ -1648,6 +1650,7 @@ class DashboardWindow(QMainWindow):
     """Minimalist dark desktop analytics window for RocketStats."""
 
     lobby_hold_binding_changed = Signal(str)
+    club_config_changed = Signal(object)  # emits ClubConfig
 
     def __init__(
         self,
@@ -1657,6 +1660,7 @@ class DashboardWindow(QMainWindow):
         initial_playlist_id: int = 11,
         player_name: str = "",
         lobby_hold_binding: str = "",
+        club_config: ClubConfig | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1665,6 +1669,7 @@ class DashboardWindow(QMainWindow):
         self._playlist_id = initial_playlist_id
         self._player_name = player_name.strip()
         self._lobby_hold_binding = lobby_hold_binding.strip()
+        self._club_config: ClubConfig = club_config if club_config is not None else ClubConfig()
         self._range_days: int | None = 30
         self._selected_day: date | None = None
         self._dataset: DashboardDataset | None = None
@@ -1723,6 +1728,7 @@ class DashboardWindow(QMainWindow):
         for page_idx, label in (
             (0, "Resumen y MMR"),
             (3, "Estadísticas"),
+            (4, "Club"),
             (1, "Rivales y Compañeros"),
         ):
             nbtn = QPushButton(label, self._sidebar)
@@ -2062,6 +2068,13 @@ class DashboardWindow(QMainWindow):
         # Page 3: Estadísticas personales (telemetría, radar, clutch, medallas, récords, tendencias)
         self._stats_page = StatsPageWidget(self._db, self._telemetry_db, self._pages)
         self._pages.addWidget(self._stats_page)
+
+        # Page 4: Club (configuración única, selector de alineación, KPIs, récords colectivos e historial)
+        self._club_page = ClubPageWidget(
+            self._db, self._telemetry_db, self._club_config, self._pages
+        )
+        self._club_page.club_config_changed.connect(self._on_club_config_changed)
+        self._pages.addWidget(self._club_page)
         self._pages.setCurrentIndex(0)
 
     def _apply_styles(self) -> None:
@@ -2497,12 +2510,14 @@ class DashboardWindow(QMainWindow):
         self._active_page = page_index
         self._pages.setCurrentIndex(page_index)
         self._pl_bar.setVisible(page_index == 0)
-        self._refresh_btn.setVisible(page_index in (0, 1, 3))
+        self._refresh_btn.setVisible(page_index in (0, 1, 3, 4))
         self._sync_tab_checks()
         if page_index == 1:
             self._players_page.refresh_data()
         elif page_index == 3:
             self._stats_page.refresh_data()
+        elif page_index == 4:
+            self._club_page.refresh_data()
 
     def set_lobby_hold_binding(self, binding: str) -> None:
         self._lobby_hold_binding = binding.strip()
@@ -2511,6 +2526,15 @@ class DashboardWindow(QMainWindow):
     def _on_lobby_hold_binding_changed(self, binding: str) -> None:
         self._lobby_hold_binding = binding.strip()
         self.lobby_hold_binding_changed.emit(self._lobby_hold_binding)
+
+    def set_club_config(self, club_config: ClubConfig) -> None:
+        self._club_config = club_config
+        self._club_page.set_club_config(club_config, emit=False)
+
+    def _on_club_config_changed(self, club_config: object) -> None:
+        if isinstance(club_config, ClubConfig):
+            self._club_config = club_config
+            self.club_config_changed.emit(club_config)
 
     def set_player_name(self, name: str) -> None:
         cleaned = name.strip()
@@ -2549,6 +2573,7 @@ class DashboardWindow(QMainWindow):
         self._render_matches_table()
         self._players_page.refresh_data()
         self._stats_page.refresh_data()
+        self._club_page.refresh_data()
 
     def _sync_tab_checks(self) -> None:
         for pid, btn in self._playlist_buttons.items():

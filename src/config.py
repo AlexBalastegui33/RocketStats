@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from src.models import DEFAULT_PLAYLIST_ID
@@ -60,6 +60,52 @@ def clamp_rank_height_scale(value: object, default: float = 1.0) -> float:
         return default
     clamped = max(MIN_RANK_HEIGHT_SCALE, min(MAX_RANK_HEIGHT_SCALE, numeric))
     return round(clamped, 2)
+
+
+def _sanitize_hex_color(value: object) -> str:
+    """Return normalized `#RRGGBB` string or empty string for default."""
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if not raw:
+        return ""
+    if not raw.startswith("#"):
+        raw = f"#{raw}"
+    if len(raw) == 7 and all(ch in "0123456789abcdefABCDEF" for ch in raw[1:]):
+        return raw.upper()
+    return ""
+
+
+def _sanitize_club_members(value: object) -> list[dict[str, str]]:
+    """Normalize persisted club member entries (`player_id`, `nickname`, `platform`)."""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    for item in value:
+        if isinstance(item, str):
+            nick = item.strip()
+            if not nick:
+                continue
+            key = f"nick:{nick.lower()}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            out.append({"player_id": "", "nickname": nick, "platform": ""})
+            continue
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("player_id") or "").strip()
+        nick = str(item.get("nickname") or "").strip()
+        plat = str(item.get("platform") or "").strip()
+        if not pid and not nick:
+            continue
+        key = f"id:{pid.lower()}" if pid else f"nick:{nick.lower()}"
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        out.append({"player_id": pid, "nickname": nick or pid, "platform": plat})
+    return out
 
 
 def default_rocket_league_dir() -> Path:
@@ -128,6 +174,10 @@ class AppConfig:
     first_run_completed: bool = False
     scoreboard_ocr_enabled: bool = True
     max_recent_matches: int = 8
+    club_name: str = ""
+    club_primary_color: str = ""
+    club_secondary_color: str = ""
+    club_members: list[dict[str, str]] = field(default_factory=list)
 
     def resolve_mmr_bridge_url(self) -> str:
         """Return configured MMR bridge URL (env var overrides config if set)."""
@@ -187,6 +237,10 @@ def load_config(path: Path | None = None) -> AppConfig:
         merged.get("rank_overlay_height_scale", 1.0)
     )
     merged["lobby_overlay_scale"] = clamp_ui_scale(merged.get("lobby_overlay_scale", 1.0))
+    merged["club_name"] = str(merged.get("club_name", "") or "").strip()
+    merged["club_primary_color"] = _sanitize_hex_color(merged.get("club_primary_color", ""))
+    merged["club_secondary_color"] = _sanitize_hex_color(merged.get("club_secondary_color", ""))
+    merged["club_members"] = _sanitize_club_members(merged.get("club_members"))
     try:
         return AppConfig(**merged)
     except TypeError:

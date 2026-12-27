@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import time
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QMouseEvent, QShowEvent, QWheelEvent
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QShowEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -143,6 +143,8 @@ class LobbyHistoryWindow(QWidget):
         self._active_match_guid: str = ""
         self._teammates: list[PlayerRoleStats] = []
         self._opponents: list[PlayerRoleStats] = []
+        self._ally_team_name: str | None = None
+        self._ally_team_color: str | None = None
         self._drag_offset: QPoint | None = None
         self._preferred_pos = QPoint(x, y)
         self._on_shown_callback: Callable[[], None] | None = None
@@ -388,6 +390,8 @@ class LobbyHistoryWindow(QWidget):
         playlist_label: str,
         teammates: list[PlayerRoleStats],
         opponents: list[PlayerRoleStats],
+        ally_team_name: str | None = None,
+        ally_team_color: str | None = None,
     ) -> None:
         """Display pre-kickoff lobby stats split by team with a quick fade-in."""
         self._hold_release_timer.stop()
@@ -395,11 +399,25 @@ class LobbyHistoryWindow(QWidget):
         self._playlist_lbl.setText(playlist_label)
         self._teammates = list(teammates)
         self._opponents = list(opponents)
+        self._ally_team_name = ally_team_name.strip() if ally_team_name and ally_team_name.strip() else None
+        self._ally_team_color = ally_team_color.strip() if ally_team_color and ally_team_color.strip() else None
         self._lobby_active = bool(self._teammates or self._opponents)
+        self._apply_styles()
         self._rebuild_rows()
         if self._lobby_active:
             self._safety_timer.start(self.SAFETY_HIDE_MS)
         self._apply_visibility(animate=True)
+
+    def set_ally_club_style(
+        self,
+        *,
+        ally_team_name: str | None = None,
+        ally_team_color: str | None = None,
+    ) -> None:
+        """Update club team title/color dynamically (e.g. after editing club settings)."""
+        self._ally_team_name = ally_team_name.strip() if ally_team_name and ally_team_name.strip() else None
+        self._ally_team_color = ally_team_color.strip() if ally_team_color and ally_team_color.strip() else None
+        self._apply_styles()
 
     def set_hold_showing(self, holding: bool) -> None:
         """Fade in on press with a 0.3s minimum visible time; fade out immediately if held >= 0.3s."""
@@ -441,6 +459,9 @@ class LobbyHistoryWindow(QWidget):
         self._active_match_guid = ""
         self._teammates = []
         self._opponents = []
+        self._ally_team_name = None
+        self._ally_team_color = None
+        self._apply_styles()
         self._rebuild_rows()
         self._apply_visibility(animate=False)
 
@@ -668,6 +689,9 @@ class LobbyHistoryWindow(QWidget):
         self._header_lbl.setFont(self._ui_font(7.6, bold=True))
         self._playlist_lbl.setFont(self._mono_font(7.4))
         self._ally_title.setFont(self._ui_font(7.2, bold=True))
+        self._ally_title.setText(
+            self._ally_team_name.upper() if self._ally_team_name else "TU EQUIPO"
+        )
         self._opp_title.setFont(self._ui_font(7.2, bold=True))
 
         btn_sz = self._px(18, minimum=14)
@@ -696,6 +720,23 @@ class LobbyHistoryWindow(QWidget):
         sec_radius = self._px(6, minimum=4)
         badge_radius = self._px(4, minimum=3)
 
+        ally_qc = QColor(self._ally_team_color) if self._ally_team_color else QColor(COLOR_TEAM_ALLY)
+        if not ally_qc.isValid():
+            ally_qc = QColor(COLOR_TEAM_ALLY)
+        ally_hex = ally_qc.name().upper()
+        ally_bg_rgba = f"rgba({ally_qc.red()}, {ally_qc.green()}, {ally_qc.blue()}, 24)"
+        ally_bd_rgba = f"rgba({ally_qc.red()}, {ally_qc.green()}, {ally_qc.blue()}, 78)"
+        ally_lum = 0.2126 * ally_qc.redF() + 0.7152 * ally_qc.greenF() + 0.0722 * ally_qc.blueF()
+        if ally_lum < 0.22:
+            lifted = ally_qc.lighter(195)
+            ally_title_hex = (
+                "#CBD5E1"
+                if (lifted.red() == ally_qc.red() and lifted.green() == ally_qc.green() and lifted.blue() == ally_qc.blue())
+                else lifted.name().upper()
+            )
+        else:
+            ally_title_hex = ally_hex
+
         self._card.setStyleSheet(
             f"""
             QFrame#lobbyCard {{
@@ -711,13 +752,13 @@ class LobbyHistoryWindow(QWidget):
                 color: {COLOR_TEXT_MUTED};
             }}
             QFrame#allySection {{
-                background-color: rgba(56, 189, 248, 14);
-                border: 1px solid rgba(56, 189, 248, 36);
-                border-left: 3px solid {COLOR_TEAM_ALLY};
+                background-color: {ally_bg_rgba};
+                border: 1px solid {ally_bd_rgba};
+                border-left: 3px solid {ally_hex};
                 border-radius: {sec_radius}px;
             }}
             QLabel#allySectionTitle {{
-                color: {COLOR_TEAM_ALLY};
+                color: {ally_title_hex};
                 letter-spacing: 0.6px;
             }}
             QFrame#oppSection {{

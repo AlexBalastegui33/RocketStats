@@ -15,6 +15,7 @@ from datetime import datetime
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from src.club_analytics import ClubConfig, is_club_match_teammates
 from src.collectors.log_watcher import LogWatcherWorker
 from src.collectors.mmr_bridge_client import BridgeLookupResult, MmrBridgeWorker
 from src.collectors.scoreboard_ocr import (
@@ -626,11 +627,17 @@ class TrackerController(QObject):
         if pl_id is None:
             pl_id = self._session.get_snapshot().active_playlist_id
         pl_label = playlist_short_name(pl_id)
+        club_cfg = ClubConfig.from_app_config(self._config)
+        is_club_match = is_club_match_teammates(club_cfg, teammates)
+        ally_team_name = club_cfg.name if (is_club_match and club_cfg.name) else None
+        ally_team_color = club_cfg.primary_color if (is_club_match and club_cfg.primary_color) else None
         self._lobby_overlay.show_lobby(
             match_guid=event.match_guid,
             playlist_label=pl_label,
             teammates=teammates,
             opponents=opponents,
+            ally_team_name=ally_team_name,
+            ally_team_color=ally_team_color,
         )
         self._lobby_hold_watcher.set_active(True)
 
@@ -1296,13 +1303,18 @@ class TrackerController(QObject):
                 initial_playlist_id=initial_pid,
                 player_name=self._config.local_player_name,
                 lobby_hold_binding=self._config.lobby_hold_binding,
+                club_config=ClubConfig.from_app_config(self._config),
             )
             self._dashboard.lobby_hold_binding_changed.connect(
                 self._on_lobby_hold_binding_changed
             )
+            self._dashboard.club_config_changed.connect(
+                self._on_club_config_changed
+            )
         else:
             self._dashboard.set_player_name(self._config.local_player_name)
             self._dashboard.set_lobby_hold_binding(self._config.lobby_hold_binding)
+            self._dashboard.set_club_config(ClubConfig.from_app_config(self._config))
             self._dashboard.refresh_data()
         self._dashboard.showNormal()
         self._dashboard.raise_()
@@ -1474,6 +1486,28 @@ class TrackerController(QObject):
         self._lobby_hold_watcher.set_binding(cleaned)
         self._persist_config()
         get_logger().info("[Controller] Botón hold de overlay lobby actualizado: %s", cleaned or "(sin asignar)")
+
+    def _on_club_config_changed(self, club_cfg: object) -> None:
+        if not isinstance(club_cfg, ClubConfig):
+            return
+        club_cfg.apply_to_app_config(self._config)
+        self._persist_config()
+        # Live-refresh active lobby overlay if user edits club during a match
+        if self._lobby_overlay._teammates:
+            is_club = is_club_match_teammates(club_cfg, self._lobby_overlay._teammates)
+            self._lobby_overlay.set_ally_club_style(
+                ally_team_name=(club_cfg.name if (is_club and club_cfg.name) else None),
+                ally_team_color=(
+                    club_cfg.primary_color if (is_club and club_cfg.primary_color) else None
+                ),
+            )
+        get_logger().info(
+            "[Controller] Configuración de club guardada: name=%r primary=%s secondary=%s members=%d",
+            club_cfg.name,
+            club_cfg.primary_color or "default",
+            club_cfg.secondary_color or "default",
+            len(club_cfg.members),
+        )
 
     def _on_auto_playlist_selected(self) -> None:
         self._config.auto_detect_playlist = True
