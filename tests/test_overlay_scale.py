@@ -456,6 +456,18 @@ def test_session_overlay_restore_badge_not_clipped_on_startup_snapshot(
         assert overlay._card.height() == overlay.height()
         assert overlay._footer_bar.isVisible() is True
         assert overlay._footer_bar.geometry().bottom() < overlay.height()
+
+        # F8 expanded menu includes division promotion (+MMR) and demotion (-MMR) readout
+        from src.rank_thresholds import compute_rank_progress
+
+        expected_prog = compute_rank_progress(11, 1484)
+        overlay.set_expanded(True)
+        qapp.processEvents()
+        assert overlay._division_label.isVisible() is True
+        div_html = overlay._division_label.text()
+        assert f"+{expected_prog.delta_up}" in div_html
+        assert f"-{expected_prog.delta_down}" in div_html
+        assert "Subir" in div_html and "Bajar" in div_html
     finally:
         overlay.close()
 

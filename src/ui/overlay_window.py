@@ -646,6 +646,15 @@ class OverlayWindow(QWidget):
 
         self._exp_layout.addLayout(self._meta_row)
 
+        # Compact F8 division progress readout (next promotion & demotion deltas)
+        self._division_label = QLabel(self._expanded_panel)
+        self._division_label.setObjectName("divisionProgressLbl")
+        self._division_label.setTextFormat(Qt.TextFormat.RichText)
+        self._division_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._division_label.setWordWrap(True)
+        self._division_label.setVisible(False)
+        self._exp_layout.addWidget(self._division_label)
+
         # QPainter Sparkline
         self._sparkline = MmrSparklineWidget(self._expanded_panel)
         self._exp_layout.addWidget(self._sparkline)
@@ -1006,6 +1015,7 @@ class OverlayWindow(QWidget):
         self._scale_up_btn.setFont(self._ui_font(8.0, weight=QFont.Weight.Bold))
         self._scale_reset_btn.setFont(self._mono_font(7.5, bold=True))
         self._summary_label.setFont(self._ui_font(8.0))
+        self._division_label.setFont(self._mono_font(7.8, bold=True))
         self._matches_header.setFont(self._ui_font(7.0, weight=QFont.Weight.Bold))
         self._matches_header.setStyleSheet(
             f"color: {COLOR_TEXT_MUTED}; letter-spacing: {0.8 * s:.2f}px;"
@@ -1093,6 +1103,12 @@ class OverlayWindow(QWidget):
                 background-color: rgba(15, 23, 42, 185);
                 border: 1px solid rgba(244, 63, 94, 95);
                 border-radius: {self._px(6, minimum=4)}px;
+            }}
+            QLabel#divisionProgressLbl {{
+                background-color: rgba(20, 25, 33, 185);
+                border: 1px solid rgba(255, 255, 255, 20);
+                border-radius: {self._px(6, minimum=4)}px;
+                padding: {self._px(3, minimum=2)}px {self._px(8, minimum=5)}px;
             }}
             {drawer_qss}
             """
@@ -1209,6 +1225,9 @@ class OverlayWindow(QWidget):
         self._pill_label.setText(self._render_compact_html(pl))
         self._sync_footer_visibility()
         self._summary_label.setText(self._render_summary_html(pl, snapshot.total_matches))
+        div_html = self._render_division_progress_html(pl)
+        self._division_label.setText(div_html)
+        self._division_label.setVisible(bool(div_html))
         self._sparkline.set_data(
             pl.mmr_history,
             pl.start_mmr,
@@ -1299,6 +1318,52 @@ class OverlayWindow(QWidget):
             f" • Sesión:&nbsp;<b style='color:{COLOR_TEXT_PRIMARY};'>{total_matches}</b>"
             f"{extra_line}</span>"
         )
+
+    @staticmethod
+    def _short_rank_label(tier: int, div_label: str) -> str:
+        """Compact rank badge such as `GC I · DIV II`, `C III · DIV IV`, or `SSL`."""
+        full = tier_name(tier)
+        abbrev = (
+            full.replace("Supersonic Legend", "SSL")
+            .replace("Grand Champion", "GC")
+            .replace("Champion", "C")
+            .replace("Diamond", "D")
+            .replace("Platinum", "P")
+            .replace("Gold", "G")
+            .replace("Silver", "S")
+            .replace("Bronze", "B")
+        )
+        if tier >= 22 or not div_label:
+            return abbrev
+        return f"{abbrev} · {div_label}"
+
+    def _render_division_progress_html(self, pl: PlaylistSessionStats) -> str:
+        """Render single-line promotion (+MMR) and demotion (-MMR) distance for F8 view."""
+        is_estimated = pl.pending_matches > 0 and pl.estimated_mmr is not None
+        ref_mmr = pl.estimated_mmr if is_estimated else pl.current_mmr
+        if ref_mmr is None:
+            return ""
+
+        prog = compute_rank_progress(
+            pl.playlist_id,
+            ref_mmr,
+            tier=pl.current_tier,
+            division=pl.current_division,
+        )
+        rank_txt = self._short_rank_label(prog.current_tier, prog.current_div_label)
+        parts: list[str] = [
+            f"<span style='color:{COLOR_TEXT_PRIMARY};'>{rank_txt}</span>"
+        ]
+        if prog.current_tier < 22:
+            parts.append(
+                f"<span style='color:{COLOR_POSITIVE};'>▲&nbsp;Subir:&nbsp;+{prog.delta_up}</span>"
+            )
+        if not (prog.current_tier == 1 and prog.current_div == 0):
+            parts.append(
+                f"<span style='color:{COLOR_NEGATIVE};'>▼&nbsp;Bajar:&nbsp;-{prog.delta_down}</span>"
+            )
+        sep = f"<span style='color:{COLOR_TEXT_MUTED};'>&nbsp;&nbsp;•&nbsp;&nbsp;</span>"
+        return sep.join(parts)
 
     def _render_recent_matches_html(self, matches: list[MatchRecord]) -> str:
         if not matches:
