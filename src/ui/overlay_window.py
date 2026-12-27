@@ -1119,10 +1119,13 @@ class OverlayWindow(QWidget):
 
     def _sync_window_geometry(self, *, update_preferred: bool = False) -> None:
         """Keep `_card` flush within screen edges and auto-flip the F9 drawer bottom/top."""
-        self._card.adjustSize()
-        card_hint = self._card.sizeHint()
-        card_w = max(self._card.width(), card_hint.width())
-        card_h = max(1, card_hint.height())
+        self._card.updateGeometry()
+        self._root_layout.activate()
+        card_w = max(self._px(self.BASE_WIDTH, minimum=230), self._card.minimumWidth())
+        if self._card.hasHeightForWidth():
+            card_h = max(1, self._card.heightForWidth(card_w))
+        else:
+            card_h = max(1, self._card.sizeHint().height())
         menu_h = self._unlock_bar.sizeHint().height() if not self._locked else 0
         gap = self._root_layout.spacing() if not self._locked else 0
 
@@ -1131,6 +1134,7 @@ class OverlayWindow(QWidget):
             self._unlock_dock = sync_f9_drawer_dock(
                 self._root_layout, self._card, self._unlock_bar, self._unlock_dock, "bottom"
             )
+            self._root_layout.activate()
             self.adjustSize()
             if self.pos() != self._preferred_pos:
                 self.move(self._preferred_pos)
@@ -1151,6 +1155,7 @@ class OverlayWindow(QWidget):
         self._unlock_dock = sync_f9_drawer_dock(
             self._root_layout, self._card, self._unlock_bar, self._unlock_dock, dock
         )
+        self._root_layout.activate()
         self.adjustSize()
         if self.x() != win_x or self.y() != win_y:
             self.move(win_x, win_y)
@@ -1214,8 +1219,7 @@ class OverlayWindow(QWidget):
             self._render_recent_matches_html(snapshot.recent_matches(self._max_recent_matches))
         )
 
-        self.adjustSize()
-        self._ensure_within_screen_bounds()
+        self._sync_window_geometry()
         self._apply_visibility()
 
     def _render_compact_html(self, pl: PlaylistSessionStats) -> str:

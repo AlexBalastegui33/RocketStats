@@ -395,12 +395,67 @@ def test_session_overlay_external_f9_drawer_preserves_card_size_and_auto_flips(
         assert overlay._card.sizeHint() == locked_card_size
         assert F9_DRAWER_BG in overlay.styleSheet()
 
+        # Near bottom edge -> F9 drawer flips to top while _card stays 0px flush at bottom!
         screen = overlay.screen()
         if screen is not None:
             geo = screen.geometry()
-            # Near bottom edge -> F9 drawer flips to top while _card stays 0px flush at bottom!
             assert overlay.unlock_dock == "top"
-            assert overlay.y() + overlay._card.y() + locked_card_size.height() <= geo.top() + geo.height() + 1
+            assert overlay.y() + overlay._card.y() + overlay._card.height() == geo.top() + geo.height()
+    finally:
+        overlay.close()
+
+
+def test_session_overlay_restore_badge_not_clipped_on_startup_snapshot(
+    qapp: QApplication,
+) -> None:
+    """Regression: showing F10 restore badge after startup must never overflow `_card` past window height."""
+    from datetime import datetime, timezone
+
+    pl0 = PlaylistSessionStats(playlist_id=11, short_name="2v2", display_name="Ranked 2v2")
+    snap0 = SessionSnapshot(
+        session_id=1,
+        started_at=datetime.now(timezone.utc),
+        last_activity_at=datetime.now(timezone.utc),
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=0,
+        playlists={11: pl0},
+        matches=[],
+        can_restore_previous=False,
+    )
+    pl1 = PlaylistSessionStats(
+        playlist_id=11,
+        short_name="2v2",
+        display_name="Ranked 2v2",
+        start_mmr=1484,
+        current_mmr=1484,
+        mmr_history=[1484],
+    )
+    snap1 = SessionSnapshot(
+        session_id=2,
+        started_at=datetime.now(timezone.utc),
+        last_activity_at=datetime.now(timezone.utc),
+        active_playlist_id=11,
+        in_match=False,
+        total_matches=0,
+        playlists={11: pl1},
+        matches=[],
+        can_restore_previous=True,
+    )
+
+    overlay = OverlayWindow(x=100, y=10, ui_scale=1.0, locked=True, expanded=False)
+    try:
+        overlay.update_snapshot(snap0)
+        overlay.set_game_active(True)
+        qapp.processEvents()
+
+        overlay.update_snapshot(snap1)
+        qapp.processEvents()
+
+        # `_card` height must match window height exactly (never stretched to wrapped sizeHint!)
+        assert overlay._card.height() == overlay.height()
+        assert overlay._footer_bar.isVisible() is True
+        assert overlay._footer_bar.geometry().bottom() < overlay.height()
     finally:
         overlay.close()
 

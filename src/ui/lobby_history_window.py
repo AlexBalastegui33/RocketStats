@@ -850,10 +850,15 @@ class LobbyHistoryWindow(QWidget):
 
     def _sync_window_geometry(self, *, update_preferred: bool = False) -> None:
         """Clamp `_card` to screen bounds, flip F9 drawer if needed, and keep `_card` anchored."""
-        self._card.adjustSize()
+        self._card.updateGeometry()
+        self._outer_layout.activate()
         card_hint = self._card.sizeHint()
         card_w = max(self._card.minimumWidth(), card_hint.width())
-        card_h = max(1, card_hint.height())
+        card_h = (
+            max(1, self._card.heightForWidth(card_w))
+            if self._card.hasHeightForWidth()
+            else max(1, card_hint.height())
+        )
 
         # Match external F9 drawer width to `_card` so F9 mode never inflates horizontal bounds.
         self._unlock_frame.setMaximumWidth(card_w)
@@ -864,6 +869,7 @@ class LobbyHistoryWindow(QWidget):
         screen = self.screen()
         if screen is None:
             self._set_unlock_dock("bottom")
+            self._outer_layout.activate()
             self.adjustSize()
             if self.pos() != self._preferred_pos:
                 self.move(self._preferred_pos)
@@ -882,6 +888,7 @@ class LobbyHistoryWindow(QWidget):
         if update_preferred:
             self._preferred_pos = QPoint(clamped_x, clamped_y)
         self._set_unlock_dock(dock)
+        self._outer_layout.activate()
         self.adjustSize()
         if self.x() != win_x or self.y() != win_y:
             self.move(win_x, win_y)
