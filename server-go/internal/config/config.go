@@ -17,6 +17,9 @@ type Config struct {
 	Port         int
 	BridgeAPIKey string
 
+	ClientKeysFile          string
+	ClientRequestsPerMinute int
+
 	MinRequestInterval   time.Duration
 	CacheTTL             time.Duration
 	MaxQueueSize         int
@@ -94,6 +97,7 @@ func Load(requireAPIKey bool) (Config, error) {
 	cfg := Config{
 		Host:            getEnvString("HOST", "127.0.0.1"),
 		BridgeAPIKey:    strings.TrimSpace(os.Getenv("BRIDGE_API_KEY")),
+		ClientKeysFile:     strings.TrimSpace(os.Getenv("CLIENT_KEYS_FILE")),
 		EpicSessionFile:    getEnvString("EPIC_SESSION_FILE", "./data/epic_session.json"),
 		EpicAuthCode:       strings.TrimSpace(os.Getenv("EPIC_AUTH_CODE")),
 		AllowedPlayersFile: strings.TrimSpace(os.Getenv("ALLOWED_PLAYERS_FILE")),
@@ -142,6 +146,10 @@ func Load(requireAPIKey bool) (Config, error) {
 	}
 	cfg.AuthErrorCooldown = time.Duration(authCooldownSec) * time.Second
 
+	if cfg.ClientRequestsPerMinute, err = getEnvInt("CLIENT_REQUESTS_PER_MINUTE", 20, 0, 10000); err != nil {
+		return Config{}, err
+	}
+
 	refreshHours, err := getEnvInt("SESSION_REFRESH_INTERVAL_HOURS", 6, 1, 168)
 	if err != nil {
 		return Config{}, err
@@ -158,10 +166,10 @@ func Load(requireAPIKey bool) (Config, error) {
 	}
 
 	if requireAPIKey {
-		if cfg.BridgeAPIKey == "" {
-			return Config{}, errors.New("BRIDGE_API_KEY is required (set it in .env or environment)")
+		if cfg.BridgeAPIKey == "" && cfg.ClientKeysFile == "" {
+			return Config{}, errors.New("set CLIENT_KEYS_FILE or BRIDGE_API_KEY (in .env or environment)")
 		}
-		if len(cfg.BridgeAPIKey) < 16 {
+		if cfg.BridgeAPIKey != "" && len(cfg.BridgeAPIKey) < 16 {
 			return Config{}, errors.New("BRIDGE_API_KEY must be at least 16 characters long")
 		}
 	}

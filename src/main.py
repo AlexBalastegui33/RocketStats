@@ -17,7 +17,12 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.club_analytics import ClubConfig, is_club_match_teammates
 from src.collectors.log_watcher import LogWatcherWorker
-from src.collectors.mmr_bridge_client import BridgeLookupResult, MmrBridgeWorker
+from src.collectors.mmr_bridge_client import (
+    MISSING_KEY_MESSAGE,
+    REJECTED_KEY_MESSAGE,
+    BridgeLookupResult,
+    MmrBridgeWorker,
+)
 from src.collectors.scoreboard_ocr import (
     ScoreboardOcrResult,
     ScoreboardOcrWorker,
@@ -212,6 +217,7 @@ class TrackerController(QObject):
         self._bridge_post_match_playlist_id: int | None = None
         self._last_bridge_request_monotonic: float = 0.0
         self._startup_bridge_fetched: bool = False
+        self._bridge_key_notified: bool = False
         self._in_party: bool = False
         self._party_size: int = 1
         self._is_party_leader: bool = True
@@ -882,7 +888,19 @@ class TrackerController(QObject):
         # `_on_snapshot_updated` will cancel this timer automatically.
         self._reset_bridge_pending_retry_timer(snap)
 
+    def _notify_bridge_key_problem(self, message: str) -> None:
+        """Tell the user once per run that the bridge needs a (new) key."""
+        if self._bridge_key_notified or self._simulate:
+            return
+        self._bridge_key_notified = True
+        self._tray.show_message(
+            "RocketStats", f"{message} Se pone en Configuración, en «Servidor MMR privado»."
+        )
+
     def _schedule_bridge_startup_fetch(self, *, delay_ms: int = 1500) -> None:
+        if self._config.mmr_bridge_enabled and not self._config.resolve_mmr_bridge_api_key():
+            self._set_debug_issue("bridge", MISSING_KEY_MESSAGE)
+            self._notify_bridge_key_problem(MISSING_KEY_MESSAGE)
         if self._startup_bridge_fetched or self._bridge_credentials() is None:
             return
         self._cancel_bridge_startup_timer()
@@ -908,7 +926,7 @@ class TrackerController(QObject):
             return
         if self._config.mmr_bridge_enabled:
             if not self._config.resolve_mmr_bridge_api_key():
-                self._set_debug_issue("bridge", "Bridge MMR sin API Key configurada.")
+                self._set_debug_issue("bridge", MISSING_KEY_MESSAGE)
                 return
             if not (
                 self._config.local_player_platform.strip()
@@ -1158,6 +1176,8 @@ class TrackerController(QObject):
     def _on_bridge_fetch_failed(self, reason: str, message: str) -> None:
         get_logger().info("[MMRBridge] Fallback sin datos (%s): %s", reason, message)
         self._set_debug_issue("bridge", f"Bridge ({reason}): {message}")
+        if message in (MISSING_KEY_MESSAGE, REJECTED_KEY_MESSAGE):
+            self._notify_bridge_key_problem(message)
         if reason == "manual":
             self._overlay.set_sync_state("error")
 

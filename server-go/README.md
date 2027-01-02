@@ -6,7 +6,7 @@ Está basado en [`github.com/dank/rlapi`](https://github.com/dank/rlapi) y prote
 - **Cola secuencial estricta** (1 único worker en segundo plano, nunca 2 llamadas simultáneas a PsyNet, separación mínima configurable de `2000 ms` por defecto).
 - **Caché corta en memoria** (`25 s` por defecto) protegida con `sync.RWMutex`.
 - **Freno automático (circuit breaker)** ante límites de llamadas (`CallLimitReached`) o fallos de autenticación / parche nuevo del juego, devolviendo HTTP `429`/`503` y cabecera `Retry-After` sin entrar en bucles de reintentos.
-- **Autenticación privada** por `BRIDGE_API_KEY` con comparación en tiempo constante (`crypto/subtle`).
+- **Una clave por persona** (`CLIENT_KEYS_FILE`), revocable sin reiniciar y con límite de peticiones por minuto. Comparación en tiempo constante (`crypto/subtle`).
 - **Persistencia segura de sesión Epic/EOS** (`0600`) con refresco periódico en segundo plano para evitar caducidades por inactividad.
 
 ---
@@ -16,7 +16,7 @@ Está basado en [`github.com/dank/rlapi`](https://github.com/dank/rlapi) y prote
 | Endpoint | Autenticación | Descripción |
 | :--- | :--- | :--- |
 | `GET /health` | No | Estado básico del proceso (`status`, `in_cooldown`, `queue_depth`, `queue_capacity`, `uptime_seconds`). No expone claves ni datos privados. |
-| `GET /v1/mmr?platform=epic&id=<ID>` | **Sí** (`Authorization: Bearer <BRIDGE_API_KEY>` o `X-API-Key: <BRIDGE_API_KEY>`) | Devuelve el MMR/rango por modo de juego, `reward_levels`, `fetched_at_utc`, `timestamp_utc` y `cached: true/false`. |
+| `GET /v1/mmr?platform=epic&id=<ID>` | **Sí** (`Authorization: Bearer <TU_CLAVE>` o `X-API-Key: <TU_CLAVE>`) | Devuelve el MMR/rango por modo de juego, `reward_levels`, `fetched_at_utc`, `timestamp_utc` y `cached: true/false`. |
 
 Plataformas aceptadas en `platform`: `epic`, `steam`, `ps4`, `ps5`, `psn`, `xbox`, `switch`.  
 También admite el formato canónico de PsyNet: `GET /v1/mmr?player_id=Steam|76561197960287930|0`.
@@ -44,17 +44,18 @@ Luego subes el binario y los archivos base a tu servidor Oracle Cloud:
 
 ```powershell
 # Crear carpeta destino en Oracle Cloud
-ssh -i "C:\Users\Balas\Documents\Documentos\Tecnologia\Python\Key Server Madrid.key" ubuntu@143.47.56.145 "sudo mkdir -p /opt/rocketstats-bridge/data && sudo chown -R ubuntu:ubuntu /opt/rocketstats-bridge"
+ssh -i "C:\ruta\a\tu-clave.key" ubuntu@IP_DE_TU_SERVIDOR "sudo mkdir -p /opt/rocketstats-bridge/data && sudo chown -R ubuntu:ubuntu /opt/rocketstats-bridge"
 
 # Subir binario, .env.example y archivo systemd
-scp -i "C:\Users\Balas\Documents\Documentos\Tecnologia\Python\Key Server Madrid.key" `
+scp -i "C:\ruta\a\tu-clave.key" `
   .\bin\rocketstats-bridge-linux-arm64 `
   .\.env.example `
+  .\client_keys.example.txt `
   .\deploy\rocketstats-bridge.service `
-  ubuntu@143.47.56.145:/opt/rocketstats-bridge/
+  ubuntu@IP_DE_TU_SERVIDOR:/opt/rocketstats-bridge/
 
 # Renombrar y dar permisos de ejecucion
-ssh -i "C:\Users\Balas\Documents\Documentos\Tecnologia\Python\Key Server Madrid.key" ubuntu@143.47.56.145 "mv /opt/rocketstats-bridge/rocketstats-bridge-linux-arm64 /opt/rocketstats-bridge/rocketstats-bridge && chmod +x /opt/rocketstats-bridge/rocketstats-bridge"
+ssh -i "C:\ruta\a\tu-clave.key" ubuntu@IP_DE_TU_SERVIDOR "mv /opt/rocketstats-bridge/rocketstats-bridge-linux-arm64 /opt/rocketstats-bridge/rocketstats-bridge && chmod +x /opt/rocketstats-bridge/rocketstats-bridge"
 ```
 
 ### Opción B: Compilación nativa directamente en Oracle Cloud (Ubuntu ARM64)
@@ -130,13 +131,19 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Genera un `BRIDGE_API_KEY` seguro de 64 caracteres hexadecimales:
+Crea una clave para cada persona (repite la última línea cambiando el nombre):
 
 ```bash
-openssl rand -hex 32
+cp client_keys.example.txt data/client_keys.txt
+chmod 600 data/client_keys.txt
+echo "ana = $(openssl rand -hex 32)" >> data/client_keys.txt
 ```
 
-Edita `.env` (`nano /opt/rocketstats-bridge/.env`) y pega ese token en `BRIDGE_API_KEY=...`.  
+Envía a cada uno **solo su clave** por un canal privado; la pega en la app, en el diálogo del servidor MMR. Para quitarle el acceso a alguien, borra su línea: no hay que reiniciar.
+
+> No escribas claves en el código ni las subas a Git. Si una se filtra, cámbiala: borrarla del repositorio no basta, porque sigue en el historial.
+
+En `.env` deja `CLIENT_KEYS_FILE=./data/client_keys.txt`. `BRIDGE_API_KEY` (una clave compartida por todos) sigue funcionando, pero es opcional.  
 Mantén `HOST=127.0.0.1` si vas a usar Caddy o Nginx con HTTPS (muy recomendado).
 
 ### 3.2. Instalar y activar el servicio `systemd`
@@ -169,7 +176,7 @@ curl -s -H "Authorization: Bearer TU_BRIDGE_API_KEY" \
 
 ## 4. Puertos en Oracle Cloud y HTTPS con Caddy (MUY recomendado)
 
-> **Importante:** Nunca envíes `BRIDGE_API_KEY` por HTTP sin cifrar por Internet. Pon el servidor Go escuchando solo en `127.0.0.1:8080` y coloca **Caddy** (o Nginx) delante para servir HTTPS automático con Let's Encrypt.
+> **Importante:** Nunca envíes las claves por HTTP sin cifrar por Internet. Pon el servidor Go escuchando solo en `127.0.0.1:8080` y coloca **Caddy** (o Nginx) delante para servir HTTPS automático con Let's Encrypt.
 
 ### 4.1. Ingress Rules en Oracle Cloud (OCI Console)
 
@@ -199,7 +206,7 @@ sudo netfilter-persistent save
 
 ### 4.3. Ejemplo mínimo con Caddy (HTTPS automático en 2 minutos)
 
-Si apuntas un dominio o subdominio (por ejemplo `mmr.tudominio.com`, o un subdominio gratuito de DuckDNS como `rocketstats-tuusuario.duckdns.org`) a tu IP `143.47.56.145`:
+Si apuntas un dominio o subdominio (por ejemplo `mmr.tudominio.com`, o un subdominio gratuito de DuckDNS como `rocketstats-tuusuario.duckdns.org`) a tu IP `IP_DE_TU_SERVIDOR`:
 
 ```bash
 sudo apt update && sudo apt install -y caddy

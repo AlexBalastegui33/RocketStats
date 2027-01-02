@@ -41,6 +41,7 @@ La primera vez que abras `RocketStats.exe`, aparecerá un asistente rápido con 
 
 Pulsa **Guardar y empezar**.
 - **Detección automática:** No necesitas escribir tu nombre de usuario ni tu Steam/Epic ID; RocketStats los detecta automáticamente desde `Launch.log` al abrir Rocket League.
+- **Clave del servidor MMR (opcional):** si usas el servidor privado, pide tu clave personal a quien lo administra y pégala en **Configuración → Servidor MMR privado**. Sin ella todo lo demás funciona; solo deja de consultarse el MMR por esa vía.
 - Si ya tenías Rocket League abierto durante la instalación, **ciérralo y vuelve a abrirlo una vez** para que cargue `TAStatsAPI.ini`.
 
 ### 4. Configura Rocket League en Sin bordes (Borderless)
