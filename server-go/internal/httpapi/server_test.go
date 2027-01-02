@@ -69,7 +69,7 @@ func TestGetMMR_RequiresValidBridgeAPIKeyAndNeverLogsSecrets(t *testing.T) {
 	})
 	defer svc.Close()
 
-	srv := httpapi.NewServer(svc, secretKey, logger)
+	srv := httpapi.NewServer(svc, httpapi.NewAuthenticator(secretKey, "", 0, logger), logger)
 
 	// 1. Missing API key -> 401
 	req := httptest.NewRequest(http.MethodGet, "/v1/mmr?platform=epic&id=abc123", nil)
@@ -164,7 +164,7 @@ func TestGetMMR_RateLimitReturns429AndRetryAfterHeader(t *testing.T) {
 	})
 	defer svc.Close()
 
-	srv := httpapi.NewServer(svc, secretKey, nil)
+	srv := httpapi.NewServer(svc, httpapi.NewAuthenticator(secretKey, "", 0, nil), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/mmr?platform=steam&id=76561197960287930", nil)
 	req.Header.Set("Authorization", "Bearer "+secretKey)
@@ -197,14 +197,14 @@ func TestGetMMR_RateLimitReturns429AndRetryAfterHeader(t *testing.T) {
 	}
 }
 
-func TestGetMMR_AllowlistFiltersByUsernameOrPlayerIDAndHotReloads(t *testing.T) {
+func TestGetMMR_AllowlistFiltersByPlayerIDAndHotReloads(t *testing.T) {
 	const secretKey = "super-secret-bridge-key-1234567890"
 
 	dir := t.TempDir()
 	allowPath := dir + "/allowed_players.txt"
 	initial := strings.Join([]string{
 		"# Amigos permitidos",
-		"AlexBalastegui  # mi usuario",
+		"name:AlexBalastegui  # los nombres se ignoran",
 		"steam:76561199047811285",
 		"epic:82bb4d471e9a4c5d850da0dad8fb7006",
 	}, "\n") + "\n"
@@ -221,7 +221,7 @@ func TestGetMMR_AllowlistFiltersByUsernameOrPlayerIDAndHotReloads(t *testing.T) 
 	defer svc.Close()
 
 	al := httpapi.NewAllowlist(allowPath, nil)
-	srv := httpapi.NewServer(svc, secretKey, nil, al)
+	srv := httpapi.NewServer(svc, httpapi.NewAuthenticator(secretKey, "", 0, nil), nil, al)
 
 	// 1. Unknown user -> 403 Forbidden (must NOT hit PsyNet mock!)
 	req := httptest.NewRequest(http.MethodGet, "/v1/mmr?platform=steam&id=999999999&username=RandomGuy", nil)
@@ -244,40 +244,107 @@ func TestGetMMR_AllowlistFiltersByUsernameOrPlayerIDAndHotReloads(t *testing.T) 
 		t.Fatalf("expected 200 for allowlisted steam id, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. Allowed by case-insensitive username -> 200 OK
+	// 3. An allowed username sent by the client must NOT grant access to another ID -> 403
 	req = httptest.NewRequest(http.MethodGet, "/v1/mmr?platform=epic&id=111111&username=alexbalastegui", nil)
 	req.Header.Set("Authorization", "Bearer "+secretKey)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for allowlisted username, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for a spoofed username, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Hot-reload: add a new friend to file (change size & modtime) -> 200 OK without restart!
-	updated := initial + "AmigoNuevo\n"
+	updated := initial + "123456789\n"
 	if err := os.WriteFile(allowPath, []byte(updated), 0o600); err != nil {
 		t.Fatalf("update allowlist: %v", err)
 	}
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(allowPath, future, future)
 
-	req = httptest.NewRequest(http.MethodGet, "/v1/mmr?platform=steam&id=123456789&username=AmigoNuevo", nil)
+	req = httptest.NewRequest(http.MethodGet, "/v1/mmr?platform=steam&id=123456789", nil)
 	req.Header.Set("Authorization", "Bearer "+secretKey)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 after hot-reload adding AmigoNuevo, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 200 after hot-reload adding a new ID, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. /health reports allowlist_enabled=true and allowlist_entries=4 without leaking names.
+	// 5. /health reports allowlist_enabled=true and allowlist_entries=3 without leaking names.
 	hReq := httptest.NewRequest(http.MethodGet, "/health", nil)
 	hRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(hRec, hReq)
 	hBody := hRec.Body.String()
-	if !strings.Contains(hBody, `"allowlist_enabled":true`) || !strings.Contains(hBody, `"allowlist_entries":4`) {
+	if !strings.Contains(hBody, `"allowlist_enabled":true`) || !strings.Contains(hBody, `"allowlist_entries":3`) {
 		t.Fatalf("unexpected /health allowlist fields: %s", hBody)
 	}
-	if strings.Contains(hBody, "AlexBalastegui") || strings.Contains(hBody, "AmigoNuevo") {
+	if strings.Contains(hBody, "AlexBalastegui") {
 		t.Fatalf("/health leaked allowlist usernames: %s", hBody)
+	}
+}
+
+func TestGetMMR_ClientKeysCanBeRevokedAndAreRateLimited(t *testing.T) {
+	const anaKey = "ana-key-0123456789-0123456789-0123456789"
+	const luisKey = "luis-key-0123456789-0123456789-0123456789"
+
+	path := t.TempDir() + "/client_keys.txt"
+	if err := os.WriteFile(path, []byte("# amigos\nana = "+anaKey+"\nluis = "+luisKey+"\ncorta = abc\n"), 0o600); err != nil {
+		t.Fatalf("write keys: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	svc := bridge.NewService(&stubClient{}, bridge.ServiceConfig{
+		MinRequestInterval: 20 * time.Millisecond,
+		CacheTTL:           25 * time.Second,
+		MaxQueueSize:       10,
+	})
+	defer svc.Close()
+	srv := httpapi.NewServer(svc, httpapi.NewAuthenticator("", path, 2, logger), logger)
+
+	get := func(key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v1/mmr?platform=epic&id=abc123", nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Short keys and an empty key (no shared key configured) never authenticate.
+	for _, key := range []string{"abc", ""} {
+		if rec := get(key); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for key %q, got %d", key, rec.Code)
+		}
+	}
+
+	// Ana spends her 2 requests per minute; Luis keeps his own budget.
+	for i := 0; i < 2; i++ {
+		if rec := get(anaKey); rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for ana, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec := get(anaKey)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 over the limit, got %d", rec.Code)
+	}
+	if secs, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || secs < 1 {
+		t.Fatalf("expected positive Retry-After, got %q", rec.Header().Get("Retry-After"))
+	}
+	if rec := get(luisKey); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for luis, got %d", rec.Code)
+	}
+
+	// Removing Luis' line revokes only his key, without restarting.
+	if err := os.WriteFile(path, []byte("ana = "+anaKey+"\n"), 0o600); err != nil {
+		t.Fatalf("update keys: %v", err)
+	}
+	if rec := get(luisKey); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for a revoked key, got %d", rec.Code)
+	}
+	if rec := get(anaKey); rec.Code == http.StatusUnauthorized {
+		t.Fatal("ana's key must keep working after revoking luis")
+	}
+
+	if logs := logBuf.String(); strings.Contains(logs, anaKey) || strings.Contains(logs, luisKey) {
+		t.Fatal("SECURITY VIOLATION: a client key was written to logs")
 	}
 }

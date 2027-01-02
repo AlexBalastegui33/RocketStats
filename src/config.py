@@ -166,7 +166,7 @@ class AppConfig:
     local_player_id: str = ""
     mmr_bridge_enabled: bool = True
     mmr_bridge_url: str = "https://rocketstats-balas.duckdns.org"
-    mmr_bridge_api_key: str = "a1c908fe45a89ab46013948eebf0daf13cd7f52a38972e8252cafb5fa9ec68b3"
+    mmr_bridge_api_key: str = ""
     mmr_bridge_post_match_delay_sec: float = 22.0
     debug_mode: bool = False
     game_poll_interval_ms: int = 3000

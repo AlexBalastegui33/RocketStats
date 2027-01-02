@@ -19,14 +19,13 @@ import (
 // Server wires HTTP endpoints to the bridge.Service.
 type Server struct {
 	service   *bridge.Service
-	apiKey    string
 	allowlist *Allowlist
 	logger    *slog.Logger
 	handler   http.Handler
 }
 
 // NewServer constructs the HTTP router with /health and authenticated /v1/mmr.
-func NewServer(service *bridge.Service, apiKey string, logger *slog.Logger, allowlist ...*Allowlist) *Server {
+func NewServer(service *bridge.Service, auth *Authenticator, logger *slog.Logger, allowlist ...*Allowlist) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -38,14 +37,13 @@ func NewServer(service *bridge.Service, apiKey string, logger *slog.Logger, allo
 
 	s := &Server{
 		service:   service,
-		apiKey:    apiKey,
 		allowlist: al,
 		logger:    logger,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
-	mux.Handle("GET /v1/mmr", requireAPIKey(apiKey, logger, http.HandlerFunc(s.handleGetMMR)))
+	mux.Handle("GET /v1/mmr", requireAPIKey(auth, logger, http.HandlerFunc(s.handleGetMMR)))
 
 	s.handler = requestLogger(logger, mux)
 	return s
@@ -105,12 +103,13 @@ func (s *Server) handleGetMMR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The username is chosen by the client, so it is only logged, never used to authorize.
 	username := strings.TrimSpace(r.URL.Query().Get("username"))
 	if username == "" {
 		username = strings.TrimSpace(r.URL.Query().Get("name"))
 	}
 
-	if s.allowlist != nil && !s.allowlist.Allow(platform, playerID, username) {
+	if s.allowlist != nil && !s.allowlist.Allow(platform, playerID) {
 		s.logger.Warn("request rejected by player allowlist",
 			slog.String("platform", string(platform)),
 			slog.String("player_id", playerID),

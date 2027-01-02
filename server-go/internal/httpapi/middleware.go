@@ -3,7 +3,9 @@ package httpapi
 import (
 	"crypto/subtle"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,18 +27,28 @@ func constantTimeEquals(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// requireAPIKey enforces BRIDGE_API_KEY authentication using constant-time comparison.
+// requireAPIKey authenticates the client by its API key and applies its request limit.
 // It NEVER logs the supplied token or expected secret.
-func requireAPIKey(expectedKey string, logger *slog.Logger, next http.Handler) http.Handler {
+func requireAPIKey(auth *Authenticator, logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		provided := extractAPIKey(r)
-		if !constantTimeEquals(provided, expectedKey) {
+		client, ok := auth.Authenticate(provided)
+		if !ok {
 			logger.Warn("unauthorized request rejected",
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),
 				slog.String("remote_addr", r.RemoteAddr),
 			)
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
+			return
+		}
+		if wait, allowed := auth.Take(client); !allowed {
+			logger.Warn("client request limit reached",
+				slog.String("client", client),
+				slog.String("remote_addr", r.RemoteAddr),
+			)
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
+			writeJSONError(w, http.StatusTooManyRequests, "client_rate_limit", "too many requests for this key; try again shortly")
 			return
 		}
 		next.ServeHTTP(w, r)

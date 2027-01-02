@@ -1,0 +1,7 @@
+# Una clave por persona. Copia este archivo a ./data/client_keys.txt y protegelo:
+#   chmod 600 data/client_keys.txt
+# Genera cada clave con: openssl rand -hex 32   (minimo 32 caracteres)
+# No hace falta reiniciar al guardar. Borra una linea para quitarle el acceso a esa persona.
+#
+# nombre = clave
+# ana = PEGA_AQUI_LA_CLAVE_DE_ANA

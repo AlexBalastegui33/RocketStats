@@ -118,8 +118,9 @@ func main() {
 
 	rlClient.StartSessionKeeper(appCtx)
 
+	auth := httpapi.NewAuthenticator(cfg.BridgeAPIKey, cfg.ClientKeysFile, cfg.ClientRequestsPerMinute, logger)
 	allowlist := httpapi.NewAllowlist(cfg.AllowedPlayersFile, logger)
-	apiServer := httpapi.NewServer(svc, cfg.BridgeAPIKey, logger, allowlist)
+	apiServer := httpapi.NewServer(svc, auth, logger, allowlist)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr(),
 		Handler:           apiServer.Handler(),

@@ -11,7 +11,7 @@ import (
 	"github.com/dank/rlapi"
 )
 
-// Allowlist enforces an optional hot-reloading whitelist of permitted players/usernames.
+// Allowlist enforces an optional hot-reloading whitelist of permitted player IDs.
 // When path is empty, allowlist enforcement is disabled (all authenticated requests pass).
 type Allowlist struct {
 	path   string
@@ -23,7 +23,6 @@ type Allowlist struct {
 	loaded   bool
 	entries  map[string]struct{}
 	byPlatID map[string]struct{}
-	byName   map[string]struct{}
 }
 
 // NewAllowlist creates a hot-reloading allowlist backed by a plain-text file.
@@ -37,7 +36,6 @@ func NewAllowlist(path string, logger *slog.Logger) *Allowlist {
 		logger:   logger,
 		entries:  make(map[string]struct{}),
 		byPlatID: make(map[string]struct{}),
-		byName:   make(map[string]struct{}),
 	}
 	if a.path != "" {
 		a.reloadIfChanged()
@@ -58,17 +56,18 @@ func (a *Allowlist) Count() int {
 	a.reloadIfChanged()
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return len(a.entries) + len(a.byPlatID) + len(a.byName)
+	return len(a.entries) + len(a.byPlatID)
 }
 
 // Allow returns true if the requested player is permitted by the allowlist.
 // Supported line formats in ALLOWED_PLAYERS_FILE (case-insensitive, # comments allowed):
-//   - AlexBalastegui                   (username or raw ID)
-//   - name:AlexBalastegui              (explicit username)
+//   - 76561199047811285                (raw ID, any platform)
 //   - steam:76561199047811285          (platform:id)
 //   - epic:82bb4d471e9a4c5d850da0dad8fb7006
 //   - Steam|76561199047811285|0        (PsyNet PlayerID format)
-func (a *Allowlist) Allow(platform rlapi.Platform, playerID, username string) bool {
+//
+// Usernames are not accepted: the client sends its own, so anyone could claim an allowed one.
+func (a *Allowlist) Allow(platform rlapi.Platform, playerID string) bool {
 	if !a.Enabled() {
 		return true
 	}
@@ -76,7 +75,6 @@ func (a *Allowlist) Allow(platform rlapi.Platform, playerID, username string) bo
 
 	platLower := strings.ToLower(strings.TrimSpace(string(platform)))
 	idLower := strings.ToLower(strings.TrimSpace(playerID))
-	nameLower := strings.ToLower(strings.TrimSpace(username))
 	platIDKey := platLower + ":" + idLower
 
 	a.mu.RLock()
@@ -91,14 +89,6 @@ func (a *Allowlist) Allow(platform rlapi.Platform, playerID, username string) bo
 	}
 	if idLower != "" {
 		if _, ok := a.entries[idLower]; ok {
-			return true
-		}
-	}
-	if nameLower != "" {
-		if _, ok := a.byName[nameLower]; ok {
-			return true
-		}
-		if _, ok := a.entries[nameLower]; ok {
 			return true
 		}
 	}
@@ -117,7 +107,6 @@ func (a *Allowlist) reloadIfChanged() {
 		a.loaded = false
 		a.entries = make(map[string]struct{})
 		a.byPlatID = make(map[string]struct{})
-		a.byName = make(map[string]struct{})
 		a.mu.Unlock()
 		if wasLoaded || !os.IsNotExist(err) {
 			a.logger.Warn("allowlist file unreadable; denying requests until fixed",
@@ -144,7 +133,6 @@ func (a *Allowlist) reloadIfChanged() {
 
 	entries := make(map[string]struct{})
 	byPlatID := make(map[string]struct{})
-	byName := make(map[string]struct{})
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -170,14 +158,14 @@ func (a *Allowlist) reloadIfChanged() {
 			}
 		}
 
-		// Support explicit prefix: steam:<id>, epic:<id>, ps4:<id>, xboxone:<id>, switch:<id>, name:<user>
+		// Support explicit prefix: steam:<id>, epic:<id>, ps4:<id>, xboxone:<id>, switch:<id>
 		if colonIdx := strings.IndexByte(line, ':'); colonIdx > 0 {
 			prefix := strings.ToLower(strings.TrimSpace(line[:colonIdx]))
 			val := strings.ToLower(strings.TrimSpace(line[colonIdx+1:]))
 			if val != "" {
 				switch prefix {
 				case "name", "user", "username":
-					byName[val] = struct{}{}
+					a.logger.Warn("allowlist entry by username ignored; use platform:id", slog.String("entry", line))
 					continue
 				case "steam", "epic", "egs", "ps4", "psn", "ps5", "xbox", "xboxone", "xbl", "switch", "nintendo":
 					normPlat := normalizeAllowlistPlatform(prefix)
@@ -187,6 +175,10 @@ func (a *Allowlist) reloadIfChanged() {
 			}
 		}
 
+		// Lists written for older versions may hold usernames: keep them harmless but say so.
+		if strings.Trim(strings.ToLower(line), "0123456789abcdef") != "" {
+			a.logger.Warn("allowlist entry looks like a username; only player IDs are checked", slog.String("entry", line))
+		}
 		entries[strings.ToLower(line)] = struct{}{}
 	}
 	if err := scanner.Err(); err != nil {
@@ -197,11 +189,10 @@ func (a *Allowlist) reloadIfChanged() {
 	a.mu.Lock()
 	a.entries = entries
 	a.byPlatID = byPlatID
-	a.byName = byName
 	a.modTime = info.ModTime()
 	a.size = info.Size()
 	a.loaded = true
-	total := len(entries) + len(byPlatID) + len(byName)
+	total := len(entries) + len(byPlatID)
 	a.mu.Unlock()
 
 	a.logger.Info("loaded player allowlist",

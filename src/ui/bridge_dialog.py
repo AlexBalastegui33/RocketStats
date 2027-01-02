@@ -28,7 +28,7 @@ from src.ui.tray import create_tray_icon
 
 
 class BridgeSettingsDialog(QDialog):
-    """Dark-themed settings dialog so friends can paste BRIDGE_API_KEY without editing JSON."""
+    """Dark-themed settings dialog so friends can paste their bridge key without editing JSON."""
 
     def __init__(
         self,
@@ -139,7 +139,7 @@ class BridgeSettingsDialog(QDialog):
         key_row = QHBoxLayout()
         self._key_input = QLineEdit(api_key, self)
         self._key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._key_input.setPlaceholderText("Pega aquí el BRIDGE_API_KEY")
+        self._key_input.setPlaceholderText("Pega aquí tu clave personal")
         key_row.addWidget(self._key_input, 1)
 
         self._show_key_btn = QPushButton("Ver", self)
@@ -238,7 +238,7 @@ class BridgeSettingsDialog(QDialog):
             (
                 f"Conexión HTTPS correcta con {url}\n"
                 f"Estado /health: {health.get('status', 'ok')}\n\n"
-                "Pega tu BRIDGE_API_KEY (y abre Rocket League para autodetectar tu ID) "
+                "Pega tu clave personal (y abre Rocket League para autodetectar tu ID) "
                 "para probar la lectura de MMR."
             ),
         )

@@ -213,10 +213,7 @@ def test_default_bridge_api_key_and_debug_footer_never_widens_overlay() -> None:
 
     cfg = AppConfig()
     assert cfg.mmr_bridge_url == "https://rocketstats-balas.duckdns.org"
-    assert (
-        cfg.mmr_bridge_api_key
-        == "a1c908fe45a89ab46013948eebf0daf13cd7f52a38972e8252cafb5fa9ec68b3"
-    )
+    assert cfg.mmr_bridge_api_key == ""
     assert cfg.debug_mode is False
 
     app = QApplication.instance() or QApplication([])
@@ -262,6 +259,7 @@ def test_pending_match_retries_bridge_every_2_minutes_unless_intermediate_reques
         local_player_platform="steam",
         local_player_id="76561199047811285",
         mmr_bridge_enabled=True,
+        mmr_bridge_api_key="test-key",
     )
     db = TrackerDatabase(tmp_path / "pending_retry.db")
     ctrl = TrackerController(
@@ -331,4 +329,56 @@ def test_pending_match_retries_bridge_every_2_minutes_unless_intermediate_reques
         assert ctrl._bridge_pending_retry_timer is None
     finally:
         ctrl.shutdown()
+        db.close()
+
+
+def test_no_secret_looking_literals_in_source() -> None:
+    """A 64-hex literal in the repo is almost certainly a leaked key."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    files = [p for folder in ("src", "installer", "tools", "tests") for p in (root / folder).rglob("*.py")]
+    leaked = [
+        str(p.relative_to(root))
+        for p in files
+        if re.search(r"\b[0-9a-f]{64}\b", p.read_text(encoding="utf-8"))
+    ]
+    assert leaked == []
+
+
+def test_missing_or_rejected_bridge_key_is_notified_only_once(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from src.collectors.mmr_bridge_client import MISSING_KEY_MESSAGE, REJECTED_KEY_MESSAGE
+    from src.config import AppConfig
+    from src.database import TrackerDatabase
+    from src.main import TrackerController
+
+    app = QApplication.instance() or QApplication([])
+    db = TrackerDatabase(tmp_path / "key_notice.db")
+    controller = TrackerController(
+        app,
+        AppConfig(),
+        config_path=tmp_path / "config.json",
+        db=db,
+        simulate=False,
+        always_show=False,
+    )
+    shown: list[str] = []
+    controller._tray.show_message = lambda _title, message: shown.append(message)
+    try:
+        controller._schedule_bridge_startup_fetch()
+        assert len(shown) == 1 and shown[0].startswith(MISSING_KEY_MESSAGE)
+
+        controller._on_bridge_fetch_failed("startup", REJECTED_KEY_MESSAGE)
+        assert len(shown) == 1
+
+        controller._bridge_key_notified = False
+        controller._on_bridge_fetch_failed("startup", "Error de red")
+        assert len(shown) == 1
+        controller._on_bridge_fetch_failed("startup", REJECTED_KEY_MESSAGE)
+        assert len(shown) == 2 and shown[1].startswith(REJECTED_KEY_MESSAGE)
+    finally:
+        controller.shutdown()
         db.close()

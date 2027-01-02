@@ -47,6 +47,10 @@ class BridgeLookupResult:
     reason: str = ""
 
 
+MISSING_KEY_MESSAGE = "Falta tu clave del servidor MMR."
+REJECTED_KEY_MESSAGE = "El servidor MMR no acepta tu clave. Pide una nueva a quien lo administra."
+
+
 class BridgeUnavailableError(RuntimeError):
     """Raised on 429/503/timeout/network failures so callers can back off cleanly."""
 
@@ -56,7 +60,7 @@ class BridgeUnavailableError(RuntimeError):
 
 
 class BridgeAuthError(RuntimeError):
-    """Raised when BRIDGE_API_KEY is missing or rejected (HTTP 401)."""
+    """Raised when the bridge API key is missing or rejected (HTTP 401)."""
 
 
 def _parse_retry_after(raw: str | None) -> int | None:
@@ -139,7 +143,7 @@ def fetch_player_mmr(
     if not clean_base:
         raise BridgeUnavailableError("URL del servidor MMR no configurada.")
     if not clean_key:
-        raise BridgeAuthError("BRIDGE_API_KEY no configurada.")
+        raise BridgeAuthError(MISSING_KEY_MESSAGE)
     if not clean_platform or not clean_id:
         raise BridgeUnavailableError("Plataforma o ID de jugador no disponibles.")
 
@@ -163,7 +167,7 @@ def fetch_player_mmr(
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
-            raise BridgeAuthError("BRIDGE_API_KEY rechazada por el servidor (HTTP 401).") from exc
+            raise BridgeAuthError(REJECTED_KEY_MESSAGE) from exc
         if exc.code == 403:
             raise BridgeAuthError(
                 "Usuario no autorizado en la lista permitida del servidor MMR (HTTP 403)."

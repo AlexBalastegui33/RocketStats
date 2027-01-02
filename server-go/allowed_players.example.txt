@@ -5,11 +5,11 @@
 # NO hace falta reiniciar el servicio al guardar cambios.
 #
 # Formatos aceptados (uno por linea, no distingue mayusculas/minusculas):
-#   NombreDeAmigo                       -> Username (nick de Steam/Epic)
-#   steam:76561199047811285             -> Plataforma + ID exacto (mas seguro)
+#   76561199047811285                   -> ID en cualquier plataforma
+#   steam:76561199047811285             -> Plataforma + ID exacto (recomendado)
 #   epic:82bb4d471e9a4c5d850da0dad8fb7006
 #   Steam|76561199047811285|0           -> Formato PsyNet
+# Los nombres de usuario NO valen: los envia la app y cualquiera podria poner el de otro.
 # Puedes poner comentarios con # al inicio o al final de la linea.
 # ==============================================================================
-# TuUsuario
 # steam:76561190000000000  # Amigo 1
